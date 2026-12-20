@@ -1,0 +1,92 @@
+name: Mac and Linux builds
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+      - name: Bundle
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          APP=dist/Stillpad.app/Contents
+          mkdir -p "$APP/MacOS" "$APP/Resources"
+          lipo -create -output "$APP/MacOS/stillpad" target/aarch64-apple-darwin/release/stillpad target/x86_64-apple-darwin/release/stillpad
+          "$APP/MacOS/stillpad" --version
+          ICONSET=dist/Stillpad.iconset
+          mkdir -p "$ICONSET"
+          for s in 16 32 64 128 256 512; do sips -z $s $s assets/icon.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null; done
+          for s in 16 32 128 256; do cp "$ICONSET/icon_$((s*2))x$((s*2)).png" "$ICONSET/icon_${s}x${s}@2x.png"; done
+          rm "$ICONSET/icon_64x64.png"
+          iconutil -c icns "$ICONSET" -o "$APP/Resources/Stillpad.icns"
+          cat > "$APP/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Stillpad</string>
+            <key>CFBundleDisplayName</key><string>Stillpad</string>
+            <key>CFBundleIdentifier</key><string>io.github.hoyle95.stillpad</string>
+            <key>CFBundleExecutable</key><string>stillpad</string>
+            <key>CFBundleIconFile</key><string>Stillpad</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$VERSION</string>
+            <key>CFBundleVersion</key><string>$VERSION</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          sed -i '' 's/^          //' "$APP/Info.plist"
+          plutil -lint "$APP/Info.plist"
+          codesign --force --deep -s - dist/Stillpad.app
+          ditto -c -k --keepParent dist/Stillpad.app "dist/Stillpad-mac-$VERSION.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: dist/Stillpad-mac-*.zip
+      - if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "dist/Stillpad-mac-$VERSION.zip" --clobber
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev libgtk-3-dev
+      - run: cargo build --release
+      - name: Package
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          ./target/release/stillpad --version
+          DIR=dist/stillpad-$VERSION
+          mkdir -p "$DIR"
+          cp target/release/stillpad "$DIR/"
+          cp assets/icon.png "$DIR/stillpad.png"
+          cp LICENSE NOTICE.md "$DIR/"
+          printf '[Desktop Entry]\nType=Application\nName=Stillpad\nComment=A calm, simple text editor\nExec=stillpad %%F\nIcon=stillpad\nTerminal=false\nCategories=Utility;TextEditor;\nMimeType=text/plain;\n' > "$DIR/stillpad.desktop"
+          tar -C dist -czf "dist/Stillpad-linux-x86_64-$VERSION.tar.gz" "stillpad-$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/Stillpad-linux-*.tar.gz
+      - if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "dist/Stillpad-linux-x86_64-$VERSION.tar.gz" --clobber

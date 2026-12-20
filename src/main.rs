@@ -9,6 +9,9 @@ use std::sync::Arc;
 
 const APP_NAME: &str = "Stillpad";
 const PORTABLE: bool = cfg!(feature = "portable");
+const SELF_UPDATE: bool = cfg!(windows);
+const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
+const RELEASES_PAGE: &str = "https://github.com/Hoyle95/stillpad/releases/latest";
 const TAB_BAR_HEIGHT: f32 = 40.0;
 const TAB_MIN_WIDTH: f32 = 90.0;
 const TAB_MAX_WIDTH: f32 = 220.0;
@@ -466,6 +469,13 @@ impl Stillpad {
     }
 
     fn start_update(&mut self, tag: &str, ctx: &egui::Context) {
+        if !SELF_UPDATE {
+            let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            if let Err(e) = std::process::Command::new(opener).arg(RELEASES_PAGE).spawn() {
+                self.error = Some(format!("Couldn't open the download page.\n\n{RELEASES_PAGE}\n\n{e}"));
+            }
+            return;
+        }
         self.downloading = true;
         let result = self.update_download.clone();
         let tag = tag.to_owned();
@@ -765,7 +775,7 @@ impl Stillpad {
                     let text = if downloading {
                         "Downloading…".to_owned()
                     } else {
-                        format!("Install update {}", tag.trim_start_matches('v'))
+                        format!("{} update {}", if SELF_UPDATE { "Install" } else { "Get" }, tag.trim_start_matches('v'))
                     };
                     let label = egui::RichText::new(text)
                         .size(15.0)
@@ -794,7 +804,7 @@ impl Stillpad {
                     *theme_open = false;
                 }
                 let modes = [
-                    (egui::ThemePreference::System, "Match Windows"),
+                    (egui::ThemePreference::System, if cfg!(windows) { "Match Windows" } else { "Match system" }),
                     (egui::ThemePreference::Light, "Light"),
                     (egui::ThemePreference::Dark, "Dark"),
                 ];
@@ -1326,10 +1336,19 @@ fn data_dir() -> PathBuf {
             return dir.join("Stillpad data");
         }
     }
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(APP_NAME)
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(APP_NAME)
+    } else if cfg!(target_os = "macos") {
+        home().map(|h| h.join("Library/Application Support")).unwrap_or_else(std::env::temp_dir).join(APP_NAME)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home().map(|h| h.join(".local/share")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("stillpad")
+    }
 }
 
 const RELEASES_API: &str = "https://api.github.com/repos/Hoyle95/stillpad/releases/latest";
@@ -1341,18 +1360,21 @@ fn days_since_epoch() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
 fn hidden_command(program: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
     let mut command = std::process::Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
+    command.creation_flags(0x0800_0000);
     command
 }
 
+#[cfg(not(windows))]
+fn hidden_command(program: &str) -> std::process::Command {
+    std::process::Command::new(program)
+}
+
 fn fetch_latest_tag() -> Option<String> {
-    let out = hidden_command("curl.exe")
+    let out = hidden_command(CURL)
         .args(["-s", "-f", "-L", "-m", "20", "-H", "Accept: application/vnd.github+json", RELEASES_API])
         .output()
         .ok()?;
@@ -1391,7 +1413,7 @@ fn download_installer(tag: &str) -> Result<PathBuf, String> {
         std::env::temp_dir()
     };
     let path = folder.join(format!("{name}.download"));
-    let out = hidden_command("curl.exe")
+    let out = hidden_command(CURL)
         .args(["-s", "-f", "-L", "-m", "300", "-o"])
         .arg(&path)
         .arg(&url)
@@ -1404,12 +1426,19 @@ fn download_installer(tag: &str) -> Result<PathBuf, String> {
     }
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn AttachConsole(process: u32) -> i32;
     fn GetStdHandle(which: u32) -> isize;
 }
 
+#[cfg(not(windows))]
+fn print_to_console(text: &str) {
+    println!("{text}");
+}
+
+#[cfg(windows)]
 fn print_to_console(text: &str) {
     use std::io::Write;
     let out = unsafe { GetStdHandle(-11i32 as u32) };
