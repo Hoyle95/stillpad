@@ -5,6 +5,7 @@
 - `stillpad --version` (or `-v`) prints the version.
 - A Show whitespace setting under the stones: faint dots for spaces and arrows for tabs.
 - A Tab size setting under the stones: how wide a tab looks, from 1 to 8 spaces (4 by default).
+- Seven colour themes: Everforest (now the default), Solarized, Gruvbox, Catppuccin, Rosé Pine, Nord and Dracula. The original colours are the Windows theme. The old Theme setting is now called Mode.
 - The installer adds Stillpad to your PATH, so you can type `stillpad` in a terminal. It's ticked by default, winget included, and can be unticked.
 
 ## 0.2.0 (2026-12-20)
