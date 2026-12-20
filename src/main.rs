@@ -558,6 +558,13 @@ impl Stillpad {
                 ui.separator();
                 changed |= ui.checkbox(&mut settings.update_check, "Check for updates daily").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 ui.label(egui::RichText::new("Asks GitHub once a day").small().weak());
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(12.0).weak());
+                });
+                ui.add_space(2.0);
             });
         if let Some(tag) = install {
             self.start_update(&tag, &ctx);
