@@ -15,7 +15,18 @@ const EDITOR_FONT_SIZE: f32 = 15.0;
 const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 
 fn main() -> eframe::Result {
-    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--replacing-notepad") {
+        args.drain(..args.len().min(2));
+        args.retain(|a| !a.to_string_lossy().starts_with('/'));
+        if args.len() > 1 {
+            let joined = args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+            if Path::new(&joined).exists() {
+                args = vec![joined.into()];
+            }
+        }
+    }
+    let files: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
@@ -164,6 +175,8 @@ struct Stillpad {
     settings: Settings,
     update_result: Arc<std::sync::Mutex<Option<String>>>,
     update_started: bool,
+    update_download: Arc<std::sync::Mutex<Option<Result<PathBuf, String>>>>,
+    downloading: bool,
     allow_close: bool,
     error: Option<String>,
     focus_editor: bool,
@@ -183,6 +196,8 @@ impl Stillpad {
             settings: Settings::load(),
             update_result: Arc::default(),
             update_started: false,
+            update_download: Arc::default(),
+            downloading: false,
             allow_close: false,
             error: None,
             focus_editor: true,
@@ -206,6 +221,47 @@ impl Stillpad {
     fn update_available(&self) -> Option<String> {
         let tag = &self.settings.latest_release;
         (self.settings.update_asked && self.settings.update_check && version_newer(tag, env!("CARGO_PKG_VERSION"))).then(|| tag.clone())
+    }
+
+    fn start_update(&mut self, tag: &str, ctx: &egui::Context) {
+        self.downloading = true;
+        let result = self.update_download.clone();
+        let tag = tag.to_owned();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = download_installer(&tag);
+            if let Ok(mut r) = result.lock() {
+                *r = Some(outcome);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_update(&mut self, ctx: &egui::Context) {
+        let done = self.update_download.lock().ok().and_then(|mut r| r.take());
+        let Some(outcome) = done else { return };
+        self.downloading = false;
+        let installer = match outcome {
+            Ok(path) => path,
+            Err(e) => {
+                self.error = Some(format!("Couldn't download the update.\n\n{e}"));
+                return;
+            }
+        };
+        if let Err(e) = save_session(&self.docs, self.active) {
+            self.error = Some(format!("Couldn't save the open tabs, so the update didn't start.\n\n{e}"));
+            return;
+        }
+        match std::process::Command::new(&installer)
+            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+            .spawn()
+        {
+            Ok(_) => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Err(e) => self.error = Some(format!("Couldn't start the update.\n\n{e}")),
+        }
     }
 
     fn check_for_updates(&mut self, ctx: &egui::Context) {
@@ -423,6 +479,8 @@ impl Stillpad {
         if update.is_some() {
             ui.painter().circle_filled(icon_rect.right_top() + Vec2::new(-5.0, 6.0), 3.5, p.accent);
         }
+        let downloading = self.downloading;
+        let mut install = None;
         let settings = &mut self.settings;
         let mut changed = false;
         egui::Popup::menu(&icon_resp)
@@ -430,7 +488,12 @@ impl Stillpad {
             .show(|ui| {
                 ui.set_width(210.0);
                 if let Some(tag) = &update {
-                    let label = egui::RichText::new(format!("Install update {}", tag.trim_start_matches('v')))
+                    let text = if downloading {
+                        "Downloading…".to_owned()
+                    } else {
+                        format!("Install update {}", tag.trim_start_matches('v'))
+                    };
+                    let label = egui::RichText::new(text)
                         .size(15.0)
                         .strong()
                         .color(Color32::WHITE);
@@ -438,8 +501,8 @@ impl Stillpad {
                         .fill(p.accent)
                         .corner_radius(6.0);
                     ui.add_space(2.0);
-                    if ui.add_sized([210.0, 36.0], button).clicked() {
-                        open_url(&release_url(tag));
+                    if ui.add_enabled_ui(!downloading, |ui| ui.add_sized([210.0, 36.0], button)).inner.clicked() {
+                        install = Some(tag.clone());
                     }
                     ui.add_space(4.0);
                     ui.separator();
@@ -450,6 +513,9 @@ impl Stillpad {
                 changed |= ui.checkbox(&mut settings.update_check, "Check for updates daily").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 ui.label(egui::RichText::new("Asks GitHub once a day").small().weak());
             });
+        if let Some(tag) = install {
+            self.start_update(&tag, &ctx);
+        }
         if changed {
             if let Err(e) = self.settings.save() {
                 self.error = Some(format!("Couldn't save the settings.\n\n{e}"));
@@ -852,6 +918,7 @@ impl eframe::App for Stillpad {
         }
 
         self.check_for_updates(&ctx);
+        self.finish_update(&ctx);
 
         if self.asking.is_none() && self.error.is_none() {
             self.shortcuts(&ctx);
@@ -945,12 +1012,22 @@ fn version_newer(candidate: &str, current: &str) -> bool {
     !candidate.trim().is_empty() && version_parts(candidate) > version_parts(current)
 }
 
-fn release_url(tag: &str) -> String {
-    format!("https://github.com/Hoyle95/stillpad/releases/tag/{tag}")
-}
-
-fn open_url(url: &str) {
-    let _ = hidden_command("explorer.exe").arg(url).spawn();
+fn download_installer(tag: &str) -> Result<PathBuf, String> {
+    let version = tag.trim_start_matches('v');
+    let name = format!("StillpadSetup-{version}.exe");
+    let url = format!("https://github.com/Hoyle95/stillpad/releases/download/{tag}/{name}");
+    let path = std::env::temp_dir().join(&name);
+    let out = hidden_command("curl.exe")
+        .args(["-s", "-f", "-L", "-m", "300", "-o"])
+        .arg(&path)
+        .arg(&url)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() && path.exists() {
+        Ok(path)
+    } else {
+        Err(format!("GitHub didn't send the file ({url})."))
+    }
 }
 
 fn session_path() -> PathBuf {

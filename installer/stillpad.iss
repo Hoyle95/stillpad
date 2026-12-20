@@ -1,0 +1,180 @@
+#ifndef AppVersion
+  #define AppVersion "0.0.0"
+#endif
+
+[Setup]
+AppId={{18F3B901-580F-49B5-8FCD-F7A776DFA8AE}
+AppName=Stillpad
+AppVersion={#AppVersion}
+AppVerName=Stillpad {#AppVersion}
+AppPublisher=Hoyle95
+AppPublisherURL=https://github.com/Hoyle95/stillpad
+AppSupportURL=https://github.com/Hoyle95/stillpad/issues
+AppUpdatesURL=https://github.com/Hoyle95/stillpad/releases
+VersionInfoVersion={#AppVersion}
+DefaultDirName={localappdata}\Programs\Stillpad
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir=..\target\installer
+OutputBaseFilename=StillpadSetup-{#AppVersion}
+SetupIconFile=..\assets\stillpad.ico
+UninstallDisplayIcon={app}\stillpad.exe
+UninstallDisplayName=Stillpad
+WizardStyle=modern dynamic
+WizardSmallImageFile=..\assets\installer-small.png
+Compression=lzma2/max
+SolidCompression=yes
+ChangesAssociations=yes
+CloseApplications=yes
+RestartApplications=no
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+WizardSelectTasks=Welcome to Stillpad
+SelectTasksDesc=Simple and calm. A few choices, then you're done.
+SelectTasksLabel2=Tick anything you'd like, then click Install.
+FinishedHeadingLabel=Stillpad is ready
+FinishedLabel=Stillpad is installed. You can open it from the Start menu.
+
+[Tasks]
+Name: "desktopicon"; Description: "Add a desktop shortcut"; Flags: unchecked
+Name: "replacenotepad"; Description: "Replace Notepad everywhere: anything that opens Notepad opens Stillpad instead. Asks for admin once. Other Windows accounts on this PC would lose Notepad."; Flags: unchecked
+
+[Files]
+Source: "..\target\release\stillpad.exe"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{userprograms}\Stillpad"; Filename: "{app}\stillpad.exe"
+Name: "{userdesktop}\Stillpad"; Filename: "{app}\stillpad.exe"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\Stillpad.Text"; ValueType: string; ValueData: "Text Document"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Stillpad.Text\DefaultIcon"; ValueType: string; ValueData: "{app}\stillpad.exe,0"
+Root: HKCU; Subkey: "Software\Classes\Stillpad.Text\shell\open\command"; ValueType: string; ValueData: """{app}\stillpad.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Stillpad"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\shell\open\command"; ValueType: string; ValueData: """{app}\stillpad.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Stillpad"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Stillpad"
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "A plain text editor with tabs. Simple and calm."
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\stillpad.exe,0"
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Stillpad"; ValueData: "Software\Stillpad\Capabilities"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.txt\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".txt"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".txt"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.text\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".text"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".text"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.log\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".log"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".log"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.ini\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".ini"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".ini"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.cfg\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".cfg"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".cfg"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.conf\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".conf"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".conf"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.md\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".md"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".md"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.csv\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".csv"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".csv"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.json\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".json"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".json"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.xml\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".xml"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".xml"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.yaml\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".yaml"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".yaml"; ValueData: "Stillpad.Text"
+Root: HKCU; Subkey: "Software\Classes\.yml\OpenWithProgids"; ValueType: string; ValueName: "Stillpad.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\SupportedTypes"; ValueType: string; ValueName: ".yml"; ValueData: ""
+Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".yml"; ValueData: "Stillpad.Text"
+
+[Run]
+Filename: "{app}\stillpad.exe"; Description: "Open Stillpad"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\stillpad.exe"; Flags: nowait skipifnotsilent
+
+[Code]
+const
+  IFEOKey = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe';
+
+var
+  DefaultButton: TNewButton;
+
+function DebuggerValue: String;
+begin
+  Result := '"' + ExpandConstant('{app}\stillpad.exe') + '" --replacing-notepad';
+end;
+
+function NotepadIsOurs: Boolean;
+var
+  Existing: String;
+begin
+  Result := RegQueryStringValue(HKLM64, IFEOKey, 'Debugger', Existing) and (Pos('stillpad.exe', Lowercase(Existing)) > 0);
+end;
+
+procedure RunReg(Params: String);
+var
+  Code: Integer;
+begin
+  ShellExec('runas', ExpandConstant('{sys}\reg.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+procedure OpenDefaultApps(Sender: TObject);
+var
+  Code: Integer;
+begin
+  ShellExec('open', 'ms-settings:defaultapps?registeredAppUser=Stillpad', '', '', SW_SHOW, ewNoWait, Code);
+end;
+
+procedure InitializeWizard;
+begin
+  DefaultButton := TNewButton.Create(WizardForm);
+  DefaultButton.Parent := WizardForm;
+  DefaultButton.Caption := 'Make Stillpad your default';
+  DefaultButton.Left := WizardForm.ClientWidth - WizardForm.CancelButton.Left - WizardForm.CancelButton.Width;
+  DefaultButton.Top := WizardForm.NextButton.Top;
+  DefaultButton.Height := WizardForm.NextButton.Height;
+  DefaultButton.Width := ScaleX(190);
+  DefaultButton.OnClick := @OpenDefaultApps;
+  DefaultButton.Visible := False;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  DefaultButton.Visible := CurPageID = wpFinished;
+  if CurPageID = wpSelectTasks then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Existing: String;
+begin
+  if CurStep <> ssPostInstall then
+    exit;
+  if WizardIsTaskSelected('replacenotepad') then
+  begin
+    if not (RegQueryStringValue(HKLM64, IFEOKey, 'Debugger', Existing) and (Existing = DebuggerValue)) then
+      RunReg('add "HKLM\' + IFEOKey + '" /v Debugger /t REG_SZ /d "\"' + ExpandConstant('{app}\stillpad.exe') + '\" --replacing-notepad" /f /reg:64');
+  end
+  else if NotepadIsOurs and not WizardSilent then
+    RunReg('delete "HKLM\' + IFEOKey + '" /v Debugger /f /reg:64');
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usUninstall) and NotepadIsOurs then
+    RunReg('delete "HKLM\' + IFEOKey + '" /v Debugger /f /reg:64');
+end;

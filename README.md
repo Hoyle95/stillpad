@@ -26,7 +26,7 @@ Click the stones at the top left.
 - **Line wrap**: on by default
 - **Check for updates daily**: asked on first start; it only asks GitHub whether there's a newer version
 
-Settings are remembered between sessions.
+Settings and open files are both remembered between sessions.
 
 ## Shortcuts
 
