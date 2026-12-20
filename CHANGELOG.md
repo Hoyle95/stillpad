@@ -4,6 +4,11 @@
 
 - A Theme setting under the stones: Match Windows (the default), Light or Dark.
 - The stones menu shows the version you're on.
+- Line numbers sit on a slightly darker strip.
+- A little more space between lines.
+- A Text size setting under the stones, from 8 to 40 (15 by default), and Ctrl+Plus, Ctrl+Minus and Ctrl+0 to change or reset it.
+- A portable version: one file, `Stillpad-portable-x.y.z.exe`, with no installer. It keeps your tabs and settings in a `Stillpad data` folder beside it, and updates itself.
+- The installer is now called `Stillpad-installer-x.y.z.exe`.
 - Installing or upgrading with winget no longer opens Stillpad afterwards. Updating from the stones menu still reopens it with your tabs.
 
 ## 0.1.0 (2026-12-20)

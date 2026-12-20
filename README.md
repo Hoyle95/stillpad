@@ -16,7 +16,7 @@
 
 ## Install
 
-Download `StillpadSetup-0.1.0.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or use winget:
+Download `Stillpad-installer-0.1.1.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or use winget:
 
 ```
 winget install stillpad
@@ -25,6 +25,16 @@ winget install stillpad
 It installs just for you, with no admin needed. Windows may say "Windows protected your PC", because the installer isn't signed yet: click **More info**, then **Run anyway**.
 
 The installer can also make Stillpad your default for text files, or replace Notepad everywhere. Both are optional.
+
+### Portable
+
+Prefer not to install anything? Download `Stillpad-portable-0.1.1.exe` from the same release, put it in a folder of its own, and run it.
+
+- It's one file: nothing to unpack, nothing installed
+- Your tabs and settings stay beside it, in a `Stillpad data` folder
+- Nothing is written anywhere else on the PC, so it works from a USB stick
+- It updates itself, like the installed version
+- To remove it, delete the folder
 
 ## Features
 
@@ -42,6 +52,7 @@ Click the stones at the top left.
 - **Line numbers**: off by default
 - **Line wrap**: on by default
 - **Theme**: Match Windows (the default), Light or Dark
+- **Text size**: 15 by default, from 8 to 40
 - **Check for updates daily**: asked on first start; it only asks GitHub whether there's a newer version
 
 Settings and open files are both remembered between sessions.
@@ -56,6 +67,8 @@ Settings and open files are both remembered between sessions.
 | Ctrl+Shift+S | Save as |
 | Ctrl+W | Close tab |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next or previous tab |
+| Ctrl+Plus, Ctrl+Minus | Bigger or smaller text |
+| Ctrl+0 | Text size back to 15 |
 
 ## Changes
 
