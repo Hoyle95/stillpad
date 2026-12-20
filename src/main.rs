@@ -44,6 +44,7 @@ struct Palette {
     text: Color32,
     text_dim: Color32,
     button_hover: Color32,
+    accent: Color32,
 }
 
 fn palette(theme: Theme) -> Palette {
@@ -55,6 +56,7 @@ fn palette(theme: Theme) -> Palette {
             text: Color32::from_rgb(0x1A, 0x1A, 0x1A),
             text_dim: Color32::from_rgb(0x5F, 0x5F, 0x5F),
             button_hover: Color32::from_rgb(0xE0, 0xE0, 0xE0),
+            accent: Color32::from_rgb(0x2F, 0x6F, 0xD0),
         },
         Theme::Dark => Palette {
             bar: Color32::from_rgb(0x20, 0x20, 0x20),
@@ -63,29 +65,22 @@ fn palette(theme: Theme) -> Palette {
             text: Color32::from_rgb(0xF0, 0xF0, 0xF0),
             text_dim: Color32::from_rgb(0xA8, 0xA8, 0xA8),
             button_hover: Color32::from_rgb(0x33, 0x33, 0x33),
+            accent: Color32::from_rgb(0x5B, 0x8F, 0xE0),
         },
     }
 }
 
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let dir = std::env::var_os("WINDIR")
-        .map(|w| PathBuf::from(w).join("Fonts"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
-    for (name, file, family) in [
-        ("segoe", "segoeui.ttf", FontFamily::Proportional),
-        ("consolas", "consola.ttf", FontFamily::Monospace),
-    ] {
-        if let Ok(bytes) = std::fs::read(dir.join(file)) {
-            fonts
-                .font_data
-                .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .insert(0, name.to_owned());
-        }
+    let bundled: [(&str, &'static [u8], FontFamily); 2] = [
+        ("selawik", include_bytes!("../assets/fonts/Selawik-Regular.ttf"), FontFamily::Proportional),
+        ("cascadia-mono", include_bytes!("../assets/fonts/CascadiaMono-SemiLight.ttf"), FontFamily::Monospace),
+    ];
+    for (name, bytes, family) in bundled {
+        fonts
+            .font_data
+            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+        fonts.families.entry(family).or_default().insert(0, name.to_owned());
     }
     ctx.set_fonts(fonts);
 }
@@ -107,6 +102,7 @@ fn setup_style(ctx: &egui::Context) {
             v.text_cursor.stroke = Stroke::new(1.5, p.text);
             v.window_corner_radius = CornerRadius::same(8);
             style.spacing.scroll.floating = true;
+            style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         });
     }
 }
@@ -159,18 +155,15 @@ impl Doc {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Pending {
-    CloseTab(u64),
-    CloseWindow,
-}
-
 struct Stillpad {
     docs: Vec<Doc>,
     active: usize,
     next_id: u64,
-    asking: Option<(u64, Pending)>,
-    closing_window: bool,
+    asking: Option<u64>,
+    quit: bool,
+    settings: Settings,
+    update_result: Arc<std::sync::Mutex<Option<String>>>,
+    update_started: bool,
     allow_close: bool,
     error: Option<String>,
     focus_editor: bool,
@@ -186,7 +179,10 @@ impl Stillpad {
             active: 0,
             next_id: 0,
             asking: None,
-            closing_window: false,
+            quit: false,
+            settings: Settings::load(),
+            update_result: Arc::default(),
+            update_started: false,
             allow_close: false,
             error: None,
             focus_editor: true,
@@ -194,6 +190,10 @@ impl Stillpad {
             icon: None,
             on_edge: false,
         };
+        if let Some((docs, active)) = load_session(&mut app.next_id) {
+            app.docs = docs;
+            app.active = active;
+        }
         for f in files {
             app.open_path(&f);
         }
@@ -201,6 +201,36 @@ impl Stillpad {
             app.new_tab();
         }
         app
+    }
+
+    fn update_available(&self) -> Option<String> {
+        let tag = &self.settings.latest_release;
+        (self.settings.update_asked && self.settings.update_check && version_newer(tag, env!("CARGO_PKG_VERSION"))).then(|| tag.clone())
+    }
+
+    fn check_for_updates(&mut self, ctx: &egui::Context) {
+        let found = self.update_result.lock().ok().and_then(|mut r| r.take());
+        if let Some(tag) = found {
+            self.settings.latest_release = tag;
+            let _ = self.settings.save();
+        }
+        let today = days_since_epoch();
+        if !self.settings.update_asked || !self.settings.update_check || self.update_started || self.settings.last_update_check >= today {
+            return;
+        }
+        self.update_started = true;
+        self.settings.last_update_check = today;
+        let _ = self.settings.save();
+        let result = self.update_result.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(tag) = fetch_latest_tag() {
+                if let Ok(mut r) = result.lock() {
+                    *r = Some(tag);
+                }
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn take_id(&mut self) -> u64 {
@@ -288,34 +318,24 @@ impl Stillpad {
     fn request_close_tab(&mut self, i: usize) {
         if self.docs[i].dirty() {
             self.active = i;
-            self.asking = Some((self.docs[i].id, Pending::CloseTab(self.docs[i].id)));
+            self.asking = Some(self.docs[i].id);
         } else {
             self.remove_tab(i);
         }
     }
 
     fn remove_tab(&mut self, i: usize) {
-        self.docs.remove(i);
-        if self.docs.is_empty() {
-            if self.closing_window {
-                return;
-            }
-            self.new_tab();
+        if self.docs.len() == 1 {
+            let _ = std::fs::remove_file(session_path());
+            self.allow_close = true;
+            self.quit = true;
+            return;
         }
+        self.docs.remove(i);
         if self.active > i || self.active >= self.docs.len() {
             self.active = self.active.saturating_sub(1);
         }
         self.focus_editor = true;
-    }
-
-    fn continue_closing_window(&mut self, ctx: &egui::Context) {
-        if let Some(i) = self.docs.iter().position(|d| d.dirty()) {
-            self.active = i;
-            self.asking = Some((self.docs[i].id, Pending::CloseWindow));
-        } else {
-            self.allow_close = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -363,12 +383,16 @@ impl Stillpad {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
 
-        let icon_w = 44.0;
+        let icon_gap = 4.0;
+        let icon_w = TAB_BAR_HEIGHT;
         let buttons_w = WINDOW_BUTTON_WIDTH * 3.0;
         let drag_gap = 48.0;
         let plus_w = 36.0;
 
-        let icon_rect = egui::Rect::from_min_size(rect.min, Vec2::new(icon_w, TAB_BAR_HEIGHT));
+        let icon_rect = egui::Rect::from_min_size(
+            rect.min + Vec2::splat(icon_gap),
+            Vec2::splat(TAB_BAR_HEIGHT - icon_gap * 2.0),
+        );
         let tex = self.icon.get_or_insert_with(|| {
             let icon = app_icon();
             ctx.load_texture(
@@ -377,13 +401,17 @@ impl Stillpad {
                     [icon.width as usize, icon.height as usize],
                     &icon.rgba,
                 ),
-                egui::TextureOptions::LINEAR,
+                egui::TextureOptions {
+                    mipmap_mode: Some(egui::TextureFilter::Linear),
+                    ..egui::TextureOptions::LINEAR
+                },
             )
         });
-        let icon_resp = ui.interact(icon_rect, ui.scope_id().with("icon"), Sense::click());
-        let icon_draw = egui::Rect::from_center_size(icon_rect.center() + Vec2::new(2.0, 0.0), Vec2::splat(18.0));
+        let icon_resp = ui.interact(icon_rect, ui.scope_id().with("icon"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let icon_draw = egui::Rect::from_center_size(icon_rect.center(), Vec2::splat(26.0));
         if icon_resp.hovered() {
-            ui.painter().rect_filled(icon_draw.expand(5.0), 5.0, p.button_hover);
+            ui.painter().rect_filled(icon_rect, 6.0, p.button_hover);
         }
         ui.painter().image(
             tex.id(),
@@ -391,6 +419,43 @@ impl Stillpad {
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             Color32::WHITE,
         );
+        let update = self.update_available();
+        if update.is_some() {
+            ui.painter().circle_filled(icon_rect.right_top() + Vec2::new(-5.0, 6.0), 3.5, p.accent);
+        }
+        let settings = &mut self.settings;
+        let mut changed = false;
+        egui::Popup::menu(&icon_resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(210.0);
+                if let Some(tag) = &update {
+                    let label = egui::RichText::new(format!("Install update {}", tag.trim_start_matches('v')))
+                        .size(15.0)
+                        .strong()
+                        .color(Color32::WHITE);
+                    let button = egui::Button::new(label)
+                        .fill(p.accent)
+                        .corner_radius(6.0);
+                    ui.add_space(2.0);
+                    if ui.add_sized([210.0, 36.0], button).clicked() {
+                        open_url(&release_url(tag));
+                    }
+                    ui.add_space(4.0);
+                    ui.separator();
+                }
+                changed |= ui.checkbox(&mut settings.line_numbers, "Line numbers").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                changed |= ui.checkbox(&mut settings.line_wrap, "Line wrap").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                ui.separator();
+                changed |= ui.checkbox(&mut settings.update_check, "Check for updates daily").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                ui.label(egui::RichText::new("Asks GitHub once a day").small().weak());
+            });
+        if changed {
+            if let Err(e) = self.settings.save() {
+                self.error = Some(format!("Couldn't save the settings.\n\n{e}"));
+            }
+            self.focus_editor = true;
+        }
 
         self.window_buttons(ui, rect, maximized, &p);
 
@@ -419,6 +484,7 @@ impl Stillpad {
                             Vec2::new(tab_w, TAB_BAR_HEIGHT),
                             Sense::click(),
                         );
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         let body = egui::Rect::from_min_max(
                             egui::pos2(tab_rect.left(), tab_rect.bottom() - tab_h),
                             tab_rect.max,
@@ -442,7 +508,8 @@ impl Stillpad {
                             close_rect,
                             ui.scope_id().with(("close", doc.id)),
                             Sense::click(),
-                        );
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                         let show_close = active || resp.hovered() || close_resp.hovered();
                         if close_resp.hovered() {
                             ui.painter().rect_filled(close_rect, 4.0, p.button_hover);
@@ -479,6 +546,7 @@ impl Stillpad {
 
                     let (plus_rect, plus_resp) =
                         ui.allocate_exact_size(Vec2::new(plus_w, TAB_BAR_HEIGHT), Sense::click());
+                    let plus_resp = plus_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     let r = egui::Rect::from_center_size(
                         egui::pos2(plus_rect.center().x, plus_rect.bottom() - tab_h / 2.0),
                         Vec2::splat(28.0),
@@ -513,7 +581,7 @@ impl Stillpad {
                 egui::pos2(left, bar.top()),
                 Vec2::new(WINDOW_BUTTON_WIDTH, TAB_BAR_HEIGHT),
             );
-            let resp = ui.interact(r, ui.scope_id().with(kind), Sense::click());
+            let resp = ui.interact(r, ui.scope_id().with(kind), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let close = kind == "close";
             let mut color = p.text;
             if resp.hovered() {
@@ -588,30 +656,88 @@ impl Stillpad {
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) {
+        let p = palette(ui.ctx().theme());
+        let line_numbers = self.settings.line_numbers;
+        let line_wrap = self.settings.line_wrap;
         let doc = &mut self.docs[self.active];
         let id = egui::Id::unique(("editor", doc.id));
-        egui::ScrollArea::vertical()
+        let font = FontId::monospace(EDITOR_FONT_SIZE);
+        let no_wrap_font = font.clone();
+        let mut no_wrap = move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _: f32| {
+            ui.painter().layout_job(egui::text::LayoutJob::simple(
+                buf.as_str().to_owned(),
+                no_wrap_font.clone(),
+                p.text,
+                f32::INFINITY,
+            ))
+        };
+        egui::ScrollArea::new([!line_wrap, true])
             .id_salt(("scroll", doc.id))
             .auto_shrink(false)
             .show(ui, |ui| {
-                let resp = ui.add_sized(
-                    ui.available_size(),
-                    egui::TextEdit::multiline(&mut doc.text)
+                let gutter_w = if line_numbers {
+                    let lines = doc.text.bytes().filter(|&b| b == b'\n').count() + 1;
+                    let digits = lines.to_string().len().max(2) as f32;
+                    let digit_w = ui.painter().layout_no_wrap("0".into(), font.clone(), p.text).size().x;
+                    digits * digit_w + 28.0
+                } else {
+                    0.0
+                };
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let (gutter, _) =
+                        ui.allocate_exact_size(Vec2::new(gutter_w, ui.available_height()), Sense::hover());
+                    let left = if line_numbers { 6 } else { 16 };
+                    let mut edit = egui::TextEdit::multiline(&mut doc.text)
                         .id(id)
-                        .font(FontId::monospace(EDITOR_FONT_SIZE))
-                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 12)))
+                        .font(font.clone())
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                            left,
+                            right: 16,
+                            top: 12,
+                            bottom: 12,
+                        }))
                         .desired_width(f32::INFINITY)
-                        .lock_focus(true),
-                );
-                if self.focus_editor {
-                    resp.request_focus();
-                    self.focus_editor = false;
-                }
+                        .min_size(ui.available_size())
+                        .lock_focus(true);
+                    if !line_wrap {
+                        edit = edit.layouter(&mut no_wrap);
+                    }
+                    let out = edit.show(ui);
+                    if line_numbers {
+                        let clip = ui.clip_rect();
+                        let color = p.text_dim.gamma_multiply(0.7);
+                        let mut line = 1;
+                        let mut starts_line = true;
+                        for row in &out.galley.rows {
+                            let y = out.galley_pos.y + row.pos.y;
+                            if starts_line && y + row.rect().height() >= clip.top() && y <= clip.bottom() {
+                                ui.painter().text(
+                                    egui::pos2(gutter.right() - 14.0, y),
+                                    Align2::RIGHT_TOP,
+                                    line.to_string(),
+                                    font.clone(),
+                                    color,
+                                );
+                            }
+                            if row.ends_with_newline {
+                                line += 1;
+                                starts_line = true;
+                            } else {
+                                starts_line = false;
+                            }
+                        }
+                    }
+                    if self.focus_editor {
+                        out.response.response.request_focus();
+                        self.focus_editor = false;
+                    }
+                });
             });
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some((doc_id, then)) = self.asking {
+        if let Some(doc_id) = self.asking {
             let Some(i) = self.index_of(doc_id) else {
                 self.asking = None;
                 return;
@@ -642,27 +768,50 @@ impl Stillpad {
                 });
             });
             match answer {
-                Some(0) => {
-                    self.asking = None;
-                    self.closing_window = false;
-                }
+                Some(0) => self.asking = None,
                 Some(a) => {
                     self.asking = None;
                     if a == 1 && !self.save(i, false) {
-                        self.closing_window = false;
                         return;
                     }
-                    match then {
-                        Pending::CloseTab(_) => self.remove_tab(i),
-                        Pending::CloseWindow => {
-                            if a == 2 {
-                                self.docs[i].saved_text = self.docs[i].text.clone();
-                            }
-                            self.continue_closing_window(ctx);
-                        }
-                    }
+                    self.remove_tab(i);
                 }
                 None => {}
+            }
+        }
+
+        if !self.settings.update_asked && self.asking.is_none() && self.error.is_none() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("ask_updates")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Hello, welcome to Stillpad.").size(17.0).strong());
+                ui.add_space(10.0);
+                ui.label("Would you like Stillpad to do a daily check for new versions?");
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "You can change this, and many more settings, any time by clicking the stones at the top left.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(dialog_button("No thanks")).clicked() {
+                        answer = Some(false);
+                    }
+                    if ui.add(dialog_button("Yes, check daily")).clicked() {
+                        answer = Some(true);
+                    }
+                });
+            });
+            if let Some(on) = answer {
+                self.settings.update_asked = true;
+                self.settings.update_check = on;
+                if let Err(e) = self.settings.save() {
+                    self.error = Some(format!("Couldn't save the settings.\n\n{e}"));
+                }
+                self.focus_editor = true;
             }
         }
 
@@ -688,10 +837,11 @@ impl eframe::App for Stillpad {
         let ctx = ui.ctx().clone();
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            if self.asking.is_none() {
-                self.closing_window = true;
-                self.continue_closing_window(&ctx);
+            if let Err(e) = save_session(&self.docs, self.active) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.error = Some(format!("Couldn't save the open tabs, so Stillpad stayed open.\n\n{e}"));
+            } else {
+                self.allow_close = true;
             }
         }
 
@@ -700,6 +850,8 @@ impl eframe::App for Stillpad {
         for p in dropped {
             self.open_path(&p);
         }
+
+        self.check_for_updates(&ctx);
 
         if self.asking.is_none() && self.error.is_none() {
             self.shortcuts(&ctx);
@@ -724,6 +876,9 @@ impl eframe::App for Stillpad {
             .show(ui, |ui| self.editor(ui));
 
         self.dialogs(&ctx);
+        if self.quit {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
         self.resize_edges(&ctx);
 
         if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
@@ -738,35 +893,223 @@ impl eframe::App for Stillpad {
 }
 
 fn app_icon() -> egui::IconData {
-    const S: usize = 64;
-    let mut rgba = vec![0u8; S * S * 4];
-    let mut put = |x: usize, y: usize, c: [u8; 4]| {
-        let i = (y * S + x) * 4;
-        rgba[i..i + 4].copy_from_slice(&c);
-    };
-    let (l, r, t, b) = (12, 52, 6, 58);
-    for y in t..b {
-        for x in l..r {
-            let edge = x < l + 3 || x >= r - 3 || y < t + 3 || y >= b - 3;
-            let corner = (x < l + 2 || x >= r - 2) && (y < t + 2 || y >= b - 2);
-            if corner {
-                continue;
-            }
-            put(x, y, if edge { [0x3A, 0x7B, 0xD5, 255] } else { [0xFA, 0xFA, 0xFA, 255] });
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()
+}
+
+fn data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(APP_NAME)
+}
+
+const RELEASES_API: &str = "https://api.github.com/repos/Hoyle95/stillpad/releases/latest";
+
+fn days_since_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
+}
+
+fn hidden_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+fn fetch_latest_tag() -> Option<String> {
+    let out = hidden_command("curl.exe")
+        .args(["-s", "-f", "-L", "-m", "20", "-H", "Accept: application/vnd.github+json", RELEASES_API])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    let after = &body[body.find("\"tag_name\"")? + 10..];
+    let start = after.find('"')? + 1;
+    let len = after[start..].find('"')?;
+    Some(after[start..start + len].to_owned())
+}
+
+fn version_parts(v: &str) -> Vec<u64> {
+    v.trim().trim_start_matches('v').split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+
+fn version_newer(candidate: &str, current: &str) -> bool {
+    !candidate.trim().is_empty() && version_parts(candidate) > version_parts(current)
+}
+
+fn release_url(tag: &str) -> String {
+    format!("https://github.com/Hoyle95/stillpad/releases/tag/{tag}")
+}
+
+fn open_url(url: &str) {
+    let _ = hidden_command("explorer.exe").arg(url).spawn();
+}
+
+fn session_path() -> PathBuf {
+    data_dir().join("session")
+}
+
+struct Settings {
+    line_numbers: bool,
+    line_wrap: bool,
+    update_check: bool,
+    update_asked: bool,
+    last_update_check: u64,
+    latest_release: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            line_numbers: false,
+            line_wrap: true,
+            update_check: true,
+            update_asked: false,
+            last_update_check: 0,
+            latest_release: String::new(),
         }
     }
-    for (row, len) in [(20, 24), (30, 24), (40, 16)] {
-        for y in row..row + 3 {
-            for x in 20..20 + len {
-                put(x, y, [0x3A, 0x7B, 0xD5, 255]);
+}
+
+impl Settings {
+    fn path() -> PathBuf {
+        data_dir().join("settings")
+    }
+
+    fn load() -> Self {
+        let mut settings = Self::default();
+        let Ok(text) = std::fs::read_to_string(Self::path()) else {
+            return settings;
+        };
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                let value = value.trim();
+                let on = value == "on";
+                match key.trim() {
+                    "line_numbers" => settings.line_numbers = on,
+                    "line_wrap" => settings.line_wrap = on,
+                    "update_check" => settings.update_check = on,
+                    "update_asked" => settings.update_asked = on,
+                    "last_update_check" => settings.last_update_check = value.parse().unwrap_or(0),
+                    "latest_release" => settings.latest_release = value.to_owned(),
+                    _ => {}
+                }
             }
         }
+        settings
     }
-    egui::IconData { rgba, width: S as u32, height: S as u32 }
+
+    fn save(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(data_dir())?;
+        let on_off = |b: bool| if b { "on" } else { "off" };
+        std::fs::write(
+            Self::path(),
+            format!(
+                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\n",
+                on_off(self.line_numbers),
+                on_off(self.line_wrap),
+                on_off(self.update_check),
+                on_off(self.update_asked),
+                self.last_update_check,
+                self.latest_release
+            ),
+        )
+    }
+}
+
+fn push_field(out: &mut Vec<u8>, name: &str, value: &[u8]) {
+    out.extend_from_slice(format!("{name} {}\n", value.len()).as_bytes());
+    out.extend_from_slice(value);
+    out.push(b'\n');
+}
+
+fn save_session(docs: &[Doc], active: usize) -> std::io::Result<()> {
+    let mut out = b"stillpad-session 1\n".to_vec();
+    push_field(&mut out, "active", active.to_string().as_bytes());
+    for doc in docs {
+        let dirty = doc.dirty();
+        push_field(&mut out, "tab", b"");
+        if let Some(p) = &doc.path {
+            push_field(&mut out, "path", p.to_string_lossy().as_bytes());
+        }
+        push_field(&mut out, "crlf", if doc.crlf { b"1" } else { b"0" });
+        if dirty || doc.path.is_none() {
+            push_field(&mut out, "text", doc.text.as_bytes());
+        }
+    }
+    let path = session_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(tmp, path)
+}
+
+fn load_session(next_id: &mut u64) -> Option<(Vec<Doc>, usize)> {
+    let data = std::fs::read(session_path()).ok()?;
+    let mut rest = data.strip_prefix(b"stillpad-session 1\n".as_slice())?;
+    let mut fields: Vec<(String, Vec<u8>)> = Vec::new();
+    while !rest.is_empty() {
+        let line_end = rest.iter().position(|&b| b == b'\n')?;
+        let header = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let (name, len) = header.split_once(' ')?;
+        let len: usize = len.parse().ok()?;
+        let start = line_end + 1;
+        let value = rest.get(start..start + len)?.to_vec();
+        fields.push((name.to_owned(), value));
+        rest = rest.get(start + len + 1..)?;
+    }
+
+    let mut active = 0;
+    let mut tabs: Vec<(Option<PathBuf>, bool, Option<String>)> = Vec::new();
+    for (name, value) in fields {
+        let text = String::from_utf8_lossy(&value).into_owned();
+        match name.as_str() {
+            "active" => active = text.parse().unwrap_or(0),
+            "tab" => tabs.push((None, true, None)),
+            "path" => tabs.last_mut()?.0 = Some(PathBuf::from(text)),
+            "crlf" => tabs.last_mut()?.1 = text == "1",
+            "text" => tabs.last_mut()?.2 = Some(text),
+            _ => {}
+        }
+    }
+
+    let mut docs = Vec::new();
+    for (path, crlf, text) in tabs {
+        *next_id += 1;
+        let id = *next_id;
+        let doc = match (path, text) {
+            (Some(p), None) => match Doc::open(&p, id) {
+                Ok(d) => d,
+                Err(_) => continue,
+            },
+            (Some(p), Some(t)) => {
+                let saved_text = Doc::open(&p, id).map(|d| d.saved_text).unwrap_or_default();
+                Doc { path: Some(p), text: t, saved_text, crlf, id }
+            }
+            (None, Some(t)) => Doc { path: None, text: t, saved_text: String::new(), crlf, id },
+            (None, None) => continue,
+        };
+        docs.push(doc);
+    }
+    if docs.is_empty() {
+        return None;
+    }
+    let active = active.min(docs.len() - 1);
+    Some((docs, active))
 }
 
 fn dialog_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(text).min_size(Vec2::new(84.0, 30.0)).corner_radius(5.0)
+    egui::Button::new(text).min_size(Vec2::new(96.0, 30.0)).corner_radius(5.0)
 }
 
 fn draw_cross(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
@@ -795,10 +1138,10 @@ fn fit_text(ui: &egui::Ui, text: &str, font: &FontId, max_w: f32) -> String {
     let mut n = chars.len();
     while n > 1 {
         n -= 1;
-        let s: String = chars[..n].iter().collect::<String>() + "…";
+        let s: String = chars[..n].iter().collect::<String>() + "â€¦";
         if width(&s) <= max_w {
             return s;
         }
     }
-    "…".to_owned()
+    "â€¦".to_owned()
 }
