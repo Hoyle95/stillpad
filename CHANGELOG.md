@@ -9,7 +9,14 @@
 - Go to line: press Ctrl+G, or pick it in the stones menu, type a line number and press Enter.
 - A status bar, off by default: turn it on in the stones menu. It shows the line and column, how much is selected, words and characters, text size, line endings and encoding. Click the line and column to go to a line.
 - Drag tabs to put them in a different order. The order is kept for next time.
+- Turn the mouse wheel over the tabs to switch between them.
+- Four new themes: Pink Candy (light and dark), Fairy Floss (dark), Soft Era (light), and Hello Kathy, a pastel pink theme made for Stillpad (light and dark).
+- The line number strip is now the same colour as the tab bar.
+- Checkboxes, buttons, dividers and hover highlights now use each theme's own colours, instead of plain grey.
+- The word Theme in the menu no longer disappears when you point at it.
+- The stones menu scrolls when it's taller than the window, so nothing at the bottom is cut off.
 - Hold Ctrl and turn the mouse wheel to make the text bigger or smaller.
+- On a Mac, Ctrl+Tab and Ctrl+Shift+Tab now switch tabs. They used to need Cmd+Tab, which macOS keeps for switching apps.
 - The installer shows the stones in both light and dark mode, instead of Inno Setup's own pictures.
 - Replace Notepad now also works on newer Windows 11, where Windows was sending Notepad to its own Store version first. If you already use it, run the installer once by hand to get this: updates never ask for admin.
 - The installer handles Windows account names with &, ^ or % in them, says when Notepad couldn't be replaced, and won't uninstall if that would leave Notepad unable to open.

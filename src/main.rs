@@ -13,6 +13,7 @@ const SELF_UPDATE: bool = cfg!(windows);
 const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
 const RELEASES_PAGE: &str = "https://github.com/Hoyle95/stillpad/releases/latest";
 const TAB_BAR_HEIGHT: f32 = 40.0;
+const ICON_SLOT: f32 = 48.0;
 const TAB_MIN_WIDTH: f32 = 90.0;
 const TAB_MAX_WIDTH: f32 = 220.0;
 const EDITOR_FONT_SIZE: u32 = 15;
@@ -27,6 +28,7 @@ const SESSION_DELAY: f64 = 2.0;
 const FIND_LIMIT: usize = 100_000;
 const ZOOM_STEP: f32 = 0.2;
 const STATUS_HEIGHT: f32 = 26.0;
+const TAB_WHEEL_STEP: f32 = 40.0;
 const FLOAT_GAP: f32 = 20.0;
 const FLOAT_ROW: f32 = 28.0;
 const GONE_CHECK: f64 = 5.0;
@@ -107,7 +109,6 @@ fn main() -> eframe::Result {
 struct Palette {
     bar: Color32,
     editor: Color32,
-    gutter: Color32,
     tab_hover: Color32,
     text: Color32,
     text_dim: Color32,
@@ -127,9 +128,13 @@ enum Scheme {
     Everforest,
     Nord,
     Dracula,
+    PinkCandy,
+    FairyFloss,
+    SoftEra,
+    HelloKathy,
 }
 
-const SCHEMES: [(Scheme, &str, &str); 8] = [
+const SCHEMES: [(Scheme, &str, &str); 12] = [
     (Scheme::Windows, "windows", "Windows"),
     (Scheme::Solarized, "solarized", "Solarized"),
     (Scheme::Gruvbox, "gruvbox", "Gruvbox"),
@@ -138,13 +143,21 @@ const SCHEMES: [(Scheme, &str, &str); 8] = [
     (Scheme::Everforest, "everforest", "Everforest"),
     (Scheme::Nord, "nord", "Nord"),
     (Scheme::Dracula, "dracula", "Dracula"),
+    (Scheme::PinkCandy, "pink-candy", "Pink Candy"),
+    (Scheme::FairyFloss, "fairy-floss", "Fairy Floss"),
+    (Scheme::SoftEra, "soft-era", "Soft Era"),
+    (Scheme::HelloKathy, "hello-kathy", "Hello Kathy"),
 ];
 
 static SCHEME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Scheme {
     fn dark_only(self) -> bool {
-        matches!(self, Scheme::Nord | Scheme::Dracula)
+        matches!(self, Scheme::Nord | Scheme::Dracula | Scheme::FairyFloss)
+    }
+
+    fn light_only(self) -> bool {
+        matches!(self, Scheme::SoftEra)
     }
 
     fn key(self) -> &'static str {
@@ -175,7 +188,13 @@ fn on_accent(accent: Color32) -> Color32 {
 }
 
 fn theme_preference(settings: &Settings) -> egui::ThemePreference {
-    if settings.scheme.dark_only() { egui::ThemePreference::Dark } else { settings.theme }
+    if settings.scheme.dark_only() {
+        egui::ThemePreference::Dark
+    } else if settings.scheme.light_only() {
+        egui::ThemePreference::Light
+    } else {
+        settings.theme
+    }
 }
 
 fn palette(theme: Theme) -> Palette {
@@ -183,7 +202,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Windows, Theme::Light) => Palette {
             bar: rgb(0xEEEEEE),
             editor: rgb(0xFBFBFB),
-            gutter: rgb(0xF3F3F3),
             tab_hover: rgb(0xF5F5F5),
             text: rgb(0x1A1A1A),
             text_dim: rgb(0x5F5F5F),
@@ -195,7 +213,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Windows, Theme::Dark) => Palette {
             bar: rgb(0x202020),
             editor: rgb(0x2B2B2B),
-            gutter: rgb(0x262626),
             tab_hover: rgb(0x272727),
             text: rgb(0xF0F0F0),
             text_dim: rgb(0xA8A8A8),
@@ -207,7 +224,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Solarized, Theme::Light) => Palette {
             bar: rgb(0xEEE8D5),
             editor: rgb(0xFDF6E3),
-            gutter: rgb(0xF5EFDC),
             tab_hover: rgb(0xF6F0DD),
             text: rgb(0x586E75),
             text_dim: rgb(0x93A1A1),
@@ -219,7 +235,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Solarized, Theme::Dark) => Palette {
             bar: rgb(0x00212B),
             editor: rgb(0x002B36),
-            gutter: rgb(0x00252F),
             tab_hover: rgb(0x002630),
             text: rgb(0x93A1A1),
             text_dim: rgb(0x657B83),
@@ -231,7 +246,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Gruvbox, Theme::Light) => Palette {
             bar: rgb(0xEBDBB2),
             editor: rgb(0xFBF1C7),
-            gutter: rgb(0xF2E5BC),
             tab_hover: rgb(0xF3E7BE),
             text: rgb(0x3C3836),
             text_dim: rgb(0x7C6F64),
@@ -243,7 +257,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Gruvbox, Theme::Dark) => Palette {
             bar: rgb(0x1D2021),
             editor: rgb(0x282828),
-            gutter: rgb(0x232323),
             tab_hover: rgb(0x242424),
             text: rgb(0xEBDBB2),
             text_dim: rgb(0xA89984),
@@ -255,7 +268,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Catppuccin, Theme::Light) => Palette {
             bar: rgb(0xE6E9EF),
             editor: rgb(0xEFF1F5),
-            gutter: rgb(0xE9ECF1),
             tab_hover: rgb(0xEAEDF2),
             text: rgb(0x4C4F69),
             text_dim: rgb(0x6C6F85),
@@ -267,7 +279,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Catppuccin, Theme::Dark) => Palette {
             bar: rgb(0x181825),
             editor: rgb(0x1E1E2E),
-            gutter: rgb(0x1B1B29),
             tab_hover: rgb(0x1B1B2A),
             text: rgb(0xCDD6F4),
             text_dim: rgb(0xA6ADC8),
@@ -279,7 +290,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::RosePine, Theme::Light) => Palette {
             bar: rgb(0xF2E9E1),
             editor: rgb(0xFAF4ED),
-            gutter: rgb(0xF4EDE8),
             tab_hover: rgb(0xF6EFE7),
             text: rgb(0x575279),
             text_dim: rgb(0x797593),
@@ -291,7 +301,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::RosePine, Theme::Dark) => Palette {
             bar: rgb(0x191724),
             editor: rgb(0x1F1D2E),
-            gutter: rgb(0x1C1A29),
             tab_hover: rgb(0x1C1A29),
             text: rgb(0xE0DEF4),
             text_dim: rgb(0x908CAA),
@@ -303,7 +312,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Everforest, Theme::Light) => Palette {
             bar: rgb(0xEFEBD4),
             editor: rgb(0xFDF6E3),
-            gutter: rgb(0xF4F0D9),
             tab_hover: rgb(0xF6F1DC),
             text: rgb(0x5C6A72),
             text_dim: rgb(0x939F91),
@@ -315,7 +323,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Everforest, Theme::Dark) => Palette {
             bar: rgb(0x232A2E),
             editor: rgb(0x2D353B),
-            gutter: rgb(0x293036),
             tab_hover: rgb(0x283035),
             text: rgb(0xD3C6AA),
             text_dim: rgb(0x859289),
@@ -327,7 +334,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Nord, _) => Palette {
             bar: rgb(0x272C36),
             editor: rgb(0x2E3440),
-            gutter: rgb(0x2A303B),
             tab_hover: rgb(0x2A2F3A),
             text: rgb(0xD8DEE9),
             text_dim: rgb(0x7B88A1),
@@ -339,7 +345,6 @@ fn palette(theme: Theme) -> Palette {
         (Scheme::Dracula, _) => Palette {
             bar: rgb(0x21222C),
             editor: rgb(0x282A36),
-            gutter: rgb(0x252631),
             tab_hover: rgb(0x242530),
             text: rgb(0xF8F8F2),
             text_dim: rgb(0x7B86B8),
@@ -347,6 +352,72 @@ fn palette(theme: Theme) -> Palette {
             accent: rgb(0xBD93F9),
             selection: rgb(0x44475A),
             outline: rgb(0x343746),
+        },
+        (Scheme::PinkCandy, Theme::Light) => Palette {
+            bar: rgb(0xF3F3F3),
+            editor: rgb(0xFAFBFC),
+            tab_hover: rgb(0xF7F7F8),
+            text: rgb(0x565869),
+            text_dim: rgb(0x777777),
+            button_hover: rgb(0xE5E5E5),
+            accent: rgb(0xFF1277),
+            selection: rgb(0xFBCEE2),
+            outline: rgb(0xCECECE),
+        },
+        (Scheme::PinkCandy, Theme::Dark) => Palette {
+            bar: rgb(0x1E1D24),
+            editor: rgb(0x22222A),
+            tab_hover: rgb(0x202027),
+            text: rgb(0xB9BFCA),
+            text_dim: rgb(0x828DA0),
+            button_hover: rgb(0x2E2D37),
+            accent: rgb(0xFF2884),
+            selection: rgb(0x5C3A55),
+            outline: rgb(0x3D434F),
+        },
+        (Scheme::FairyFloss, _) => Palette {
+            bar: rgb(0x4A4463),
+            editor: rgb(0x5A5475),
+            tab_hover: rgb(0x524C6C),
+            text: rgb(0xF8F8F2),
+            text_dim: rgb(0xC5BDE6),
+            button_hover: rgb(0x716799),
+            accent: rgb(0xFFB8D1),
+            selection: rgb(0x8077A8),
+            outline: rgb(0x6B6390),
+        },
+        (Scheme::SoftEra, _) => Palette {
+            bar: rgb(0xF2EAEA),
+            editor: rgb(0xF9F5F5),
+            tab_hover: rgb(0xF5EDED),
+            text: rgb(0x8D6868),
+            text_dim: rgb(0xBA989C),
+            button_hover: rgb(0xE9E1E1),
+            accent: rgb(0xEC57B4),
+            selection: rgb(0xCFC9F4),
+            outline: rgb(0xE9E4E1),
+        },
+        (Scheme::HelloKathy, Theme::Light) => Palette {
+            bar: rgb(0xFFE4EE),
+            editor: rgb(0xFFF6F9),
+            tab_hover: rgb(0xFFEEF4),
+            text: rgb(0x5A3A4A),
+            text_dim: rgb(0xA86F88),
+            button_hover: rgb(0xFFD3E2),
+            accent: rgb(0xE8336D),
+            selection: rgb(0xFFC2D6),
+            outline: rgb(0xF3C4D5),
+        },
+        (Scheme::HelloKathy, Theme::Dark) => Palette {
+            bar: rgb(0x301B29),
+            editor: rgb(0x3B2233),
+            tab_hover: rgb(0x361E2E),
+            text: rgb(0xFFE6EF),
+            text_dim: rgb(0xE2A6C0),
+            button_hover: rgb(0x4E2D42),
+            accent: rgb(0xFF7AA8),
+            selection: rgb(0x7A3A5E),
+            outline: rgb(0x5A3A4E),
         },
     }
 }
@@ -380,6 +451,24 @@ fn setup_style(ctx: &egui::Context) {
             v.selection.stroke = Stroke::new(1.0, p.text);
             v.text_cursor.stroke = Stroke::new(1.5, p.text);
             v.window_corner_radius = CornerRadius::same(8);
+            v.window_stroke = Stroke::new(1.0, p.outline);
+            v.faint_bg_color = p.tab_hover;
+            let w = &mut v.widgets;
+            w.noninteractive.bg_fill = p.editor;
+            w.noninteractive.weak_bg_fill = p.editor;
+            w.noninteractive.bg_stroke = Stroke::new(1.0, p.outline);
+            w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+            for (look, fill, edge) in [
+                (&mut w.inactive, p.bar, p.outline),
+                (&mut w.hovered, p.button_hover, p.outline),
+                (&mut w.active, p.selection, p.outline),
+                (&mut w.open, p.button_hover, p.outline),
+            ] {
+                look.bg_fill = fill;
+                look.weak_bg_fill = fill;
+                look.bg_stroke = Stroke::new(1.0, edge);
+                look.fg_stroke = Stroke::new(look.fg_stroke.width, p.text);
+            }
             style.spacing.scroll.floating = true;
             style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         });
@@ -1017,6 +1106,8 @@ struct Stillpad {
     goto_select_all: bool,
     reveal: Option<(u64, usize)>,
     zoom_acc: f32,
+    tab_wheel: f32,
+    tab_seen: u64,
     count_key: (u64, usize, u64),
     counts: (usize, usize),
     place_key: (u64, usize, u64, usize),
@@ -1078,6 +1169,8 @@ impl Stillpad {
             goto_select_all: false,
             reveal: None,
             zoom_acc: 0.0,
+            tab_wheel: 0.0,
+            tab_seen: u64::MAX,
             count_key: (u64::MAX, 0, 0),
             counts: (0, 0),
             place_key: (u64::MAX, 0, 0, 0),
@@ -2048,12 +2141,12 @@ impl Stillpad {
         if pressed(ctrl_shift(Key::S)) {
             self.save(self.active, true, false);
         }
-        if pressed(ctrl_shift(Key::Tab)) {
+        if pressed(KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)) {
             let n = self.docs.len();
             self.active = (self.active + n - 1) % n;
             self.focus_editor = true;
         }
-        if pressed(ctrl(Key::Tab)) {
+        if pressed(KeyboardShortcut::new(Modifiers::CTRL, Key::Tab)) {
             self.active = (self.active + 1) % self.docs.len();
             self.focus_editor = true;
         }
@@ -2128,13 +2221,14 @@ impl Stillpad {
         }
 
         let icon_gap = 4.0;
-        let icon_w = TAB_BAR_HEIGHT;
+        let edge = window_edge(&ctx);
+        let icon_w = ICON_SLOT + edge;
         let buttons_w = WINDOW_BUTTON_WIDTH * 3.0;
         let drag_gap = 48.0;
         let plus_w = 36.0;
 
-        let icon_rect = egui::Rect::from_min_size(
-            rect.min + Vec2::splat(icon_gap),
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + edge + ICON_SLOT / 2.0, rect.top() + TAB_BAR_HEIGHT / 2.0),
             Vec2::splat(TAB_BAR_HEIGHT - icon_gap * 2.0),
         );
         let ppp = ctx.pixels_per_point();
@@ -2176,86 +2270,96 @@ impl Stillpad {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(210.0);
-                if let Some(tag) = &update {
-                    let text = if downloading {
-                        "Downloading…".to_owned()
-                    } else {
-                        format!("{} update {}", if SELF_UPDATE { "Install" } else { "Get" }, tag.trim_start_matches('v'))
-                    };
-                    let label = egui::RichText::new(text)
-                        .size(15.0)
-                        .strong()
-                        .color(on_accent(p.accent));
-                    let button = egui::Button::new(label)
-                        .fill(p.accent)
-                        .corner_radius(6.0);
-                    ui.add_space(2.0);
-                    if ui.add_enabled_ui(!downloading, |ui| ui.add_sized([210.0, 36.0], button)).inner.clicked() {
-                        install = Some(tag.clone());
+                let room = (ui.ctx().content_rect().height() - TAB_BAR_HEIGHT - 24.0).max(160.0);
+                egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
+                    ui.set_width(210.0);
+                    if let Some(tag) = &update {
+                        let text = if downloading {
+                            "Downloading…".to_owned()
+                        } else {
+                            format!("{} update {}", if SELF_UPDATE { "Install" } else { "Get" }, tag.trim_start_matches('v'))
+                        };
+                        let label = egui::RichText::new(text)
+                            .size(15.0)
+                            .strong()
+                            .color(on_accent(p.accent));
+                        let button = egui::Button::new(label)
+                            .fill(p.accent)
+                            .corner_radius(6.0);
+                        ui.add_space(2.0);
+                        if ui.add_enabled_ui(!downloading, |ui| ui.add_sized([210.0, 36.0], button)).inner.clicked() {
+                            install = Some(tag.clone());
+                        }
+                        ui.add_space(4.0);
+                        ui.separator();
                     }
+                    let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+                    let items = [
+                        (MenuFile::New, "New tab", format!("{key}+N")),
+                        (MenuFile::Open, "Open…", format!("{key}+O")),
+                        (MenuFile::Save, "Save", format!("{key}+S")),
+                        (MenuFile::SaveAs, "Save as…", format!("{key}+Shift+S")),
+                        (MenuFile::Find, "Find…", format!("{key}+F")),
+                        (MenuFile::GoTo, "Go to line…", format!("{key}+G")),
+                    ];
+                    for (action, label, shortcut) in items {
+                        if menu_item(ui, label, &shortcut).clicked() {
+                            file_action = Some(action);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    changed |= ui.checkbox(&mut settings.line_numbers, "Line numbers").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                    changed |= ui.checkbox(&mut settings.line_wrap, "Line wrap").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                    changed |= ui.checkbox(&mut settings.show_whitespace, "Show whitespace").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                    changed |= ui.checkbox(&mut settings.status_bar, "Status bar").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                    changed |= ui.checkbox(&mut settings.auto_save, "Auto save").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                    ui.separator();
+                    let schemes: Vec<(Scheme, &str)> = SCHEMES.iter().map(|(s, _, n)| (*s, *n)).collect();
+                    if dropdown(ui, "Theme", scheme_open, &mut settings.scheme, &schemes, None) {
+                        changed = true;
+                        theme_changed = true;
+                    }
+                    if *scheme_open {
+                        *theme_open = false;
+                    }
+                    let modes = [
+                        (egui::ThemePreference::System, if cfg!(windows) { "Match Windows" } else { "Match system" }),
+                        (egui::ThemePreference::Light, "Light"),
+                        (egui::ThemePreference::Dark, "Dark"),
+                    ];
+                    let fixed = if settings.scheme.dark_only() {
+                        Some("Dark only")
+                    } else if settings.scheme.light_only() {
+                        Some("Light only")
+                    } else {
+                        None
+                    };
+                    if dropdown(ui, "Mode", theme_open, &mut settings.theme, &modes, fixed) {
+                        changed = true;
+                        theme_changed = true;
+                    }
+                    if *theme_open {
+                        *scheme_open = false;
+                    }
+                    if stepper(ui, "Text size", &mut settings.font_size, MIN_FONT_SIZE, MAX_FONT_SIZE) {
+                        changed = true;
+                    }
+                    if stepper(ui, "Tab size", &mut settings.tab_size, MIN_TAB_SIZE, MAX_TAB_SIZE) {
+                        changed = true;
+                        tab_changed = true;
+                    }
+                    ui.separator();
+                    changed |= ui.checkbox(&mut settings.update_check, "Check for updates daily").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                    ui.label(egui::RichText::new("Asks GitHub once a day").small().weak());
                     ui.add_space(4.0);
                     ui.separator();
-                }
-                let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
-                let items = [
-                    (MenuFile::New, "New tab", format!("{key}+N")),
-                    (MenuFile::Open, "Open…", format!("{key}+O")),
-                    (MenuFile::Save, "Save", format!("{key}+S")),
-                    (MenuFile::SaveAs, "Save as…", format!("{key}+Shift+S")),
-                    (MenuFile::Find, "Find…", format!("{key}+F")),
-                    (MenuFile::GoTo, "Go to line…", format!("{key}+G")),
-                ];
-                for (action, label, shortcut) in items {
-                    if menu_item(ui, label, &shortcut).clicked() {
-                        file_action = Some(action);
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                changed |= ui.checkbox(&mut settings.line_numbers, "Line numbers").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                changed |= ui.checkbox(&mut settings.line_wrap, "Line wrap").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                changed |= ui.checkbox(&mut settings.show_whitespace, "Show whitespace").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                changed |= ui.checkbox(&mut settings.status_bar, "Status bar").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                changed |= ui.checkbox(&mut settings.auto_save, "Auto save").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                ui.separator();
-                let schemes: Vec<(Scheme, &str)> = SCHEMES.iter().map(|(s, _, n)| (*s, *n)).collect();
-                if dropdown(ui, "Theme", scheme_open, &mut settings.scheme, &schemes, None) {
-                    changed = true;
-                    theme_changed = true;
-                }
-                if *scheme_open {
-                    *theme_open = false;
-                }
-                let modes = [
-                    (egui::ThemePreference::System, if cfg!(windows) { "Match Windows" } else { "Match system" }),
-                    (egui::ThemePreference::Light, "Light"),
-                    (egui::ThemePreference::Dark, "Dark"),
-                ];
-                let fixed = settings.scheme.dark_only().then_some("Dark only");
-                if dropdown(ui, "Mode", theme_open, &mut settings.theme, &modes, fixed) {
-                    changed = true;
-                    theme_changed = true;
-                }
-                if *theme_open {
-                    *scheme_open = false;
-                }
-                if stepper(ui, "Text size", &mut settings.font_size, MIN_FONT_SIZE, MAX_FONT_SIZE) {
-                    changed = true;
-                }
-                if stepper(ui, "Tab size", &mut settings.tab_size, MIN_TAB_SIZE, MAX_TAB_SIZE) {
-                    changed = true;
-                    tab_changed = true;
-                }
-                ui.separator();
-                changed |= ui.checkbox(&mut settings.update_check, "Check for updates daily").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                ui.label(egui::RichText::new("Asks GitHub once a day").small().weak());
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(12.0).weak());
+                    ui.add_space(4.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(12.0).weak());
+                    });
+                    ui.add_space(2.0);
                 });
-                ui.add_space(2.0);
             });
         if let Some(tag) = install {
             self.start_update(&tag, &ctx);
@@ -2313,9 +2417,36 @@ impl Stillpad {
         let mut tab_rects = Vec::new();
         let mut dragged = None;
 
+        let wheel = if ctx.pointer_hover_pos().is_some_and(|pos| tabs_rect.contains(pos)) {
+            ctx.input(|i| i.smooth_scroll_delta)
+        } else {
+            Vec2::ZERO
+        };
+        if wheel == Vec2::ZERO {
+            self.tab_wheel = 0.0;
+        } else {
+            self.tab_wheel -= wheel.x + wheel.y;
+            let n = self.docs.len();
+            if self.tab_wheel >= TAB_WHEEL_STEP * 0.75 {
+                self.tab_wheel -= TAB_WHEEL_STEP;
+                if self.active + 1 < n {
+                    switch_to = Some(self.active + 1);
+                }
+            } else if self.tab_wheel <= -TAB_WHEEL_STEP * 0.75 {
+                self.tab_wheel += TAB_WHEEL_STEP;
+                if self.active > 0 {
+                    switch_to = Some(self.active - 1);
+                }
+            }
+        }
+        let active_id = self.docs[self.active].id;
+        let reveal_tab = self.tab_seen != active_id;
+        self.tab_seen = active_id;
+
         let mut tabs_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs_rect));
         let ui = &mut tabs_ui;
         egui::ScrollArea::horizontal()
+            .scroll_source(egui::scroll_area::ScrollSource { scroll_bar: false, drag: egui::scroll_area::DragScroll::Never, mouse_wheel: false })
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2325,6 +2456,9 @@ impl Stillpad {
                         let (tab_rect, _) = ui.allocate_exact_size(Vec2::new(tab_w, TAB_BAR_HEIGHT), Sense::hover());
                         let resp = ui.interact(tab_rect, ui.scope_id().with(("tab", doc.id)), Sense::click_and_drag());
                         tab_rects.push(tab_rect);
+                        if active && reveal_tab {
+                            ui.scroll_to_rect(tab_rect, None);
+                        }
                         if resp.dragged() {
                             dragged = Some(i);
                         }
@@ -2546,12 +2680,12 @@ impl Stillpad {
             .id_salt(("scroll", doc.id))
             .auto_shrink(false)
             .show(ui, |ui| {
-                let gutter_w = if line_numbers { TAB_BAR_HEIGHT } else { 0.0 };
+                let gutter_w = if line_numbers { ICON_SLOT + window_edge(ui.ctx()) } else { 0.0 };
                 let number_font = {
                     let lines = doc.text.bytes().filter(|&b| b == b'\n').count() + 1;
                     let digits = lines.to_string().len() as f32;
                     let digit_w = ui.painter().layout_no_wrap("0".into(), font.clone(), p.text).size().x;
-                    let room = TAB_BAR_HEIGHT - 5.0;
+                    let room = ICON_SLOT - 9.0;
                     let scale = (room / (digits * digit_w)).min(1.0);
                     egui::FontId::new(font.size * scale, font.family.clone())
                 };
@@ -2646,7 +2780,7 @@ impl Stillpad {
                                 gutter.top().max(clip.top())..=gutter.bottom().max(clip.bottom()),
                             ),
                             0.0,
-                            p.gutter,
+                            p.bar,
                         );
                         let color = p.text_dim.gamma_multiply(0.7);
                         let mut line = 1;
@@ -3091,6 +3225,10 @@ fn draw_arrow(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
     painter.line_segment([c + Vec2::new(-r, 0.0), c + Vec2::new(r, 0.0)], s);
     painter.line_segment([c + Vec2::new(r * 0.2, -r * 0.8), c + Vec2::new(r, 0.0)], s);
     painter.line_segment([c + Vec2::new(r * 0.2, r * 0.8), c + Vec2::new(r, 0.0)], s);
+}
+
+fn window_edge(ctx: &egui::Context) -> f32 {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) { 0.0 } else { 1.0 }
 }
 
 fn float_box(ctx: &egui::Context, id: &str, bottom: f32, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
@@ -4024,14 +4162,14 @@ fn dropdown<T: Copy + PartialEq>(
     let (row_rect, row) = ui.allocate_exact_size(egui::vec2(210.0, 28.0), sense);
     let text_color = ui.visuals().text_color();
     let font = egui::TextStyle::Button.resolve(ui.style());
+    if fixed.is_none() && row.hovered() {
+        ui.painter().rect_filled(row_rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
     ui.painter().text(row_rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), text_color);
     if let Some(note) = fixed {
         *open = false;
         ui.painter().text(row_rect.right_center() - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, note, font, text_color.gamma_multiply(0.5));
         return false;
-    }
-    if row.hovered() {
-        ui.painter().rect_filled(row_rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
     let current = options.iter().find(|(v, _)| *v == *value).map_or("", |(_, n)| *n);
     let arrow_c = row_rect.right_center() - egui::vec2(12.0, 0.0);
@@ -5037,6 +5175,15 @@ mod tests {
         assert!(Settings::load().scheme == Scheme::Everforest, "0.2.0 and 0.3.0 users without a theme saved were seeing Everforest");
         std::fs::write(Settings::path(), "scheme=nord\n").unwrap();
         assert!(Settings::load().scheme == Scheme::Nord);
+        let mut s = Settings::default();
+        s.theme = egui::ThemePreference::Light;
+        s.scheme = Scheme::FairyFloss;
+        assert!(theme_preference(&s) == egui::ThemePreference::Dark, "Fairy Floss is dark only");
+        s.theme = egui::ThemePreference::Dark;
+        s.scheme = Scheme::SoftEra;
+        assert!(theme_preference(&s) == egui::ThemePreference::Light, "Soft Era is light only");
+        s.scheme = Scheme::PinkCandy;
+        assert!(theme_preference(&s) == egui::ThemePreference::Dark, "Pink Candy has both");
         Settings::default().save().unwrap();
         assert!(Settings::load().scheme == Scheme::Windows, "the first save must keep the Windows theme");
     }
@@ -5868,10 +6015,14 @@ mod tests {
         screen.press(&mut app, command(), Key::T);
         assert_eq!(texts(&app), vec!["on disk", "", ""]);
         assert_eq!(app.active, 2);
-        screen.press(&mut app, command(), Key::Tab);
-        assert_eq!(app.active, 0);
-        screen.press(&mut app, shift, Key::Tab);
+        screen.press(&mut app, Modifiers::CTRL, Key::Tab);
+        assert_eq!(app.active, 0, "Ctrl+Tab is next tab on every system, Mac included");
+        screen.press(&mut app, Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
         assert_eq!(app.active, 2);
+        if cfg!(target_os = "macos") {
+            screen.press(&mut app, command(), Key::Tab);
+            assert_eq!(app.active, 2, "Cmd+Tab belongs to macOS");
+        }
         screen.press(&mut app, command(), Key::W);
         screen.press(&mut app, command(), Key::W);
         assert_eq!(texts(&app), vec!["on disk"]);
@@ -6517,6 +6668,42 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_over_the_tabs_switches_one_tab_a_notch() {
+        let dir = sandbox("wheel-tabs");
+        let paths: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| dir.join(format!("{n}.txt"))).collect();
+        for p in &paths {
+            std::fs::write(p, "x\n".repeat(200)).unwrap();
+        }
+        let mut app = app(paths.clone(), true);
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        let notch = |screen: &mut Screen, app: &mut Stillpad, at: egui::Pos2, down: bool| {
+            let event = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: Vec2::new(0.0, if down { -1.0 } else { 1.0 }),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            };
+            screen.show(app, vec![egui::Event::PointerMoved(at), event], Modifiers::NONE);
+            for _ in 0..40 {
+                screen.show(app, Vec::new(), Modifiers::NONE);
+            }
+        };
+        let tabs = egui::pos2(300.0, 22.0);
+        notch(&mut screen, &mut app, tabs, true);
+        assert_eq!(app.active, 1, "one notch down goes to the next tab");
+        notch(&mut screen, &mut app, tabs, true);
+        notch(&mut screen, &mut app, tabs, true);
+        assert_eq!(app.active, 2, "it stops at the last tab");
+        notch(&mut screen, &mut app, tabs, false);
+        assert_eq!(app.active, 1, "one notch up goes back one");
+        notch(&mut screen, &mut app, egui::pos2(400.0, 300.0), true);
+        assert_eq!(app.active, 1, "the wheel over the text scrolls the text, not the tabs");
+        assert!(app.docs.iter().all(|d| !d.dirty()));
+    }
+
+    #[test]
     fn dragging_a_tab_moves_it_and_keeps_the_same_tab_shown() {
         let dir = sandbox("drag-tabs");
         let paths: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| dir.join(format!("{n}.txt"))).collect();
@@ -6546,8 +6733,8 @@ mod tests {
         assert_eq!(names(&app), ["b.txt", "c.txt", "a.txt"], "a should have moved to the end");
         assert_eq!(app.docs[app.active].name(), "a.txt", "the dragged tab is the one shown");
         assert!(app.session_changed, "the new order should be kept for next time");
-        let c_x = 40.0 + 2.0 + 220.0 * 1.5;
-        drag(&mut screen, &mut app, c_x, 45.0);
+        let c_x = ICON_SLOT + 3.0 + 220.0 * 1.5;
+        drag(&mut screen, &mut app, c_x, ICON_SLOT + 5.0);
         assert_eq!(names(&app), ["c.txt", "b.txt", "a.txt"]);
         assert_eq!(app.docs[app.active].name(), "c.txt");
         assert_eq!(texts(&app), vec!["c.txt", "b.txt", "a.txt"], "moving tabs must never change text");
