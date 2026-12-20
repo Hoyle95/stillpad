@@ -8,5 +8,8 @@ license = "Apache-2.0"
 eframe = "0.38.1"
 rfd = "0.18.0"
 
+[features]
+portable = []
+
 [build-dependencies]
 embed-resource = "3.0.12"

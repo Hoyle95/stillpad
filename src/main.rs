@@ -8,14 +8,29 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const APP_NAME: &str = "Stillpad";
+const PORTABLE: bool = cfg!(feature = "portable");
 const TAB_BAR_HEIGHT: f32 = 40.0;
 const TAB_MIN_WIDTH: f32 = 90.0;
 const TAB_MAX_WIDTH: f32 = 220.0;
-const EDITOR_FONT_SIZE: f32 = 15.0;
+const EDITOR_FONT_SIZE: u32 = 15;
+const MIN_FONT_SIZE: u32 = 8;
+const MAX_FONT_SIZE: u32 = 40;
 const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 
 fn main() -> eframe::Result {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--remove-old") {
+        if let Some(old) = args.get(1) {
+            let old = PathBuf::from(old);
+            for _ in 0..20 {
+                if std::fs::remove_file(&old).is_ok() || !old.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+        args.drain(..args.len().min(2));
+    }
     if args.first().is_some_and(|a| a == "--replacing-notepad") {
         args.drain(..args.len().min(2));
         args.retain(|a| !a.to_string_lossy().starts_with('/'));
@@ -43,6 +58,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);
+            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             let app = Stillpad::new(files);
             cc.egui_ctx.set_theme(app.settings.theme);
             Ok(Box::new(app))
@@ -53,6 +69,7 @@ fn main() -> eframe::Result {
 struct Palette {
     bar: Color32,
     editor: Color32,
+    gutter: Color32,
     tab_hover: Color32,
     text: Color32,
     text_dim: Color32,
@@ -65,6 +82,7 @@ fn palette(theme: Theme) -> Palette {
         Theme::Light => Palette {
             bar: Color32::from_rgb(0xEE, 0xEE, 0xEE),
             editor: Color32::from_rgb(0xFB, 0xFB, 0xFB),
+            gutter: Color32::from_rgb(0xF3, 0xF3, 0xF3),
             tab_hover: Color32::from_rgb(0xF5, 0xF5, 0xF5),
             text: Color32::from_rgb(0x1A, 0x1A, 0x1A),
             text_dim: Color32::from_rgb(0x5F, 0x5F, 0x5F),
@@ -74,6 +92,7 @@ fn palette(theme: Theme) -> Palette {
         Theme::Dark => Palette {
             bar: Color32::from_rgb(0x20, 0x20, 0x20),
             editor: Color32::from_rgb(0x2B, 0x2B, 0x2B),
+            gutter: Color32::from_rgb(0x26, 0x26, 0x26),
             tab_hover: Color32::from_rgb(0x27, 0x27, 0x27),
             text: Color32::from_rgb(0xF0, 0xF0, 0xF0),
             text_dim: Color32::from_rgb(0xA8, 0xA8, 0xA8),
@@ -256,10 +275,19 @@ impl Stillpad {
             self.error = Some(format!("Couldn't save the open tabs, so the update didn't start.\n\n{e}"));
             return;
         }
-        match std::process::Command::new(&installer)
-            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1"])
-            .spawn()
-        {
+        let started = if PORTABLE {
+            swap_portable(&installer)
+        } else {
+            let setup = installer.with_extension("");
+            std::fs::rename(&installer, &setup)
+                .and_then(|_| {
+                    std::process::Command::new(&setup)
+                        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1"])
+                        .spawn()
+                })
+                .map(|_| ())
+        };
+        match started {
             Ok(_) => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -427,6 +455,25 @@ impl Stillpad {
         if pressed(ctrl(Key::W)) {
             self.request_close_tab(self.active);
         }
+        let bigger = pressed(ctrl(Key::Plus)) || pressed(ctrl(Key::Equals)) || pressed(ctrl_shift(Key::Plus)) || pressed(ctrl_shift(Key::Equals));
+        let smaller = pressed(ctrl(Key::Minus));
+        let reset = pressed(ctrl(Key::Num0));
+        let size = self.settings.font_size;
+        let new_size = if reset {
+            EDITOR_FONT_SIZE
+        } else if bigger {
+            (size + 1).min(MAX_FONT_SIZE)
+        } else if smaller {
+            size.saturating_sub(1).max(MIN_FONT_SIZE)
+        } else {
+            size
+        };
+        if new_size != size {
+            self.settings.font_size = new_size;
+            if let Err(e) = self.settings.save() {
+                self.error = Some(format!("Couldn't save the settings.\n\n{e}"));
+            }
+        }
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
@@ -553,6 +600,37 @@ impl Stillpad {
                             theme_changed = true;
                             *theme_open = false;
                         }
+                    }
+                }
+                let (size_rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 28.0), egui::Sense::hover());
+                let text_color = ui.visuals().text_color();
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                ui.painter().text(size_rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, "Text size", font.clone(), text_color);
+                let plus_rect = egui::Rect::from_center_size(size_rect.right_center() - egui::vec2(14.0, 0.0), egui::vec2(24.0, 24.0));
+                let minus_rect = plus_rect.translate(egui::vec2(-64.0, 0.0));
+                ui.painter().text(
+                    egui::pos2((plus_rect.center().x + minus_rect.center().x) / 2.0, size_rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}", settings.font_size),
+                    font,
+                    text_color,
+                );
+                for (rect, step) in [(minus_rect, -1), (plus_rect, 1)] {
+                    let next = settings.font_size as i32 + step;
+                    let allowed = (MIN_FONT_SIZE as i32..=MAX_FONT_SIZE as i32).contains(&next);
+                    let response = ui.interact(rect, ui.scope_id().with(("text_size", step)), egui::Sense::click());
+                    if allowed && response.hovered() {
+                        ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                    }
+                    let color = if allowed { text_color } else { text_color.gamma_multiply(0.3) };
+                    let stroke = Stroke::new(1.3, color);
+                    ui.painter().line_segment([rect.center() - egui::vec2(5.0, 0.0), rect.center() + egui::vec2(5.0, 0.0)], stroke);
+                    if step > 0 {
+                        ui.painter().line_segment([rect.center() - egui::vec2(0.0, 5.0), rect.center() + egui::vec2(0.0, 5.0)], stroke);
+                    }
+                    if allowed && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        settings.font_size = next as u32;
+                        changed = true;
                     }
                 }
                 ui.separator();
@@ -783,33 +861,39 @@ impl Stillpad {
         let line_wrap = self.settings.line_wrap;
         let doc = &mut self.docs[self.active];
         let id = egui::Id::unique(("editor", doc.id));
-        let font = FontId::monospace(EDITOR_FONT_SIZE);
-        let no_wrap_font = font.clone();
-        let mut no_wrap = move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _: f32| {
-            ui.painter().layout_job(egui::text::LayoutJob::simple(
+        let font = FontId::monospace(self.settings.font_size as f32);
+        let layout_font = font.clone();
+        let mut layouter = move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+            let row = ui.painter().layout_no_wrap("0".into(), layout_font.clone(), p.text).size().y;
+            let mut job = egui::text::LayoutJob::simple(
                 buf.as_str().to_owned(),
-                no_wrap_font.clone(),
+                layout_font.clone(),
                 p.text,
-                f32::INFINITY,
-            ))
+                if line_wrap { wrap_width } else { f32::INFINITY },
+            );
+            for section in &mut job.sections {
+                section.format.line_height = Some(row + 2.0);
+            }
+            ui.painter().layout_job(job)
         };
         egui::ScrollArea::new([!line_wrap, true])
             .id_salt(("scroll", doc.id))
             .auto_shrink(false)
             .show(ui, |ui| {
-                let gutter_w = if line_numbers {
+                let gutter_w = if line_numbers { TAB_BAR_HEIGHT } else { 0.0 };
+                let number_font = {
                     let lines = doc.text.bytes().filter(|&b| b == b'\n').count() + 1;
-                    let digits = lines.to_string().len().max(2) as f32;
+                    let digits = lines.to_string().len() as f32;
                     let digit_w = ui.painter().layout_no_wrap("0".into(), font.clone(), p.text).size().x;
-                    digits * digit_w + 28.0
-                } else {
-                    0.0
+                    let room = TAB_BAR_HEIGHT - 5.0;
+                    let scale = (room / (digits * digit_w)).min(1.0);
+                    egui::FontId::new(font.size * scale, font.family.clone())
                 };
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let (gutter, _) =
                         ui.allocate_exact_size(Vec2::new(gutter_w, ui.available_height()), Sense::hover());
-                    let left = if line_numbers { 6 } else { 16 };
+                    let left = if line_numbers { 12 } else { 16 };
                     let mut edit = egui::TextEdit::multiline(&mut doc.text)
                         .id(id)
                         .font(font.clone())
@@ -822,12 +906,18 @@ impl Stillpad {
                         .desired_width(f32::INFINITY)
                         .min_size(ui.available_size())
                         .lock_focus(true);
-                    if !line_wrap {
-                        edit = edit.layouter(&mut no_wrap);
-                    }
+                    edit = edit.layouter(&mut layouter);
                     let out = edit.show(ui);
                     if line_numbers {
                         let clip = ui.clip_rect();
+                        ui.painter().rect_filled(
+                            egui::Rect::from_x_y_ranges(
+                                gutter.x_range(),
+                                gutter.top().max(clip.top())..=gutter.bottom().max(clip.bottom()),
+                            ),
+                            0.0,
+                            p.gutter,
+                        );
                         let color = p.text_dim.gamma_multiply(0.7);
                         let mut line = 1;
                         let mut starts_line = true;
@@ -835,10 +925,10 @@ impl Stillpad {
                             let y = out.galley_pos.y + row.pos.y;
                             if starts_line && y + row.rect().height() >= clip.top() && y <= clip.bottom() {
                                 ui.painter().text(
-                                    egui::pos2(gutter.right() - 14.0, y),
-                                    Align2::RIGHT_TOP,
+                                    egui::pos2(gutter.right() - 4.0, y + row.rect().height() / 2.0),
+                                    Align2::RIGHT_CENTER,
                                     line.to_string(),
-                                    font.clone(),
+                                    number_font.clone(),
                                     color,
                                 );
                             }
@@ -1020,6 +1110,11 @@ fn app_icon() -> egui::IconData {
 }
 
 fn data_dir() -> PathBuf {
+    if PORTABLE {
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+            return dir.join("Stillpad data");
+        }
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -1070,9 +1165,21 @@ fn version_newer(candidate: &str, current: &str) -> bool {
 
 fn download_installer(tag: &str) -> Result<PathBuf, String> {
     let version = tag.trim_start_matches('v');
-    let name = format!("StillpadSetup-{version}.exe");
+    let name = if PORTABLE {
+        format!("Stillpad-portable-{version}.exe")
+    } else {
+        format!("Stillpad-installer-{version}.exe")
+    };
     let url = format!("https://github.com/Hoyle95/stillpad/releases/download/{tag}/{name}");
-    let path = std::env::temp_dir().join(&name);
+    let folder = if PORTABLE {
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::temp_dir()
+    };
+    let path = folder.join(format!("{name}.download"));
     let out = hidden_command("curl.exe")
         .args(["-s", "-f", "-L", "-m", "300", "-o"])
         .arg(&path)
@@ -1084,6 +1191,27 @@ fn download_installer(tag: &str) -> Result<PathBuf, String> {
     } else {
         Err(format!("GitHub didn't send the file ({url})."))
     }
+}
+
+fn swap_portable(download: &Path) -> std::io::Result<()> {
+    let current = std::env::current_exe()?;
+    let folder = current.parent().map(Path::to_path_buf).unwrap_or_default();
+    let current_name = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let new_name = download.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let target = if current_name.to_lowercase().starts_with("stillpad-portable-") {
+        folder.join(&new_name)
+    } else {
+        current.clone()
+    };
+    let old = folder.join(format!("{current_name}.old"));
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&current, &old)?;
+    if let Err(e) = std::fs::rename(download, &target) {
+        let _ = std::fs::rename(&old, &current);
+        return Err(e);
+    }
+    std::process::Command::new(&target).arg("--remove-old").arg(&old).spawn()?;
+    Ok(())
 }
 
 fn session_path() -> PathBuf {
@@ -1098,6 +1226,7 @@ struct Settings {
     last_update_check: u64,
     latest_release: String,
     theme: egui::ThemePreference,
+    font_size: u32,
 }
 
 impl Default for Settings {
@@ -1110,6 +1239,7 @@ impl Default for Settings {
             last_update_check: 0,
             latest_release: String::new(),
             theme: egui::ThemePreference::System,
+            font_size: EDITOR_FONT_SIZE,
         }
     }
 }
@@ -1135,6 +1265,9 @@ impl Settings {
                     "update_asked" => settings.update_asked = on,
                     "last_update_check" => settings.last_update_check = value.parse().unwrap_or(0),
                     "latest_release" => settings.latest_release = value.to_owned(),
+                    "font_size" => {
+                        settings.font_size = value.parse().unwrap_or(EDITOR_FONT_SIZE).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+                    }
                     "theme" => {
                         settings.theme = match value {
                             "light" => egui::ThemePreference::Light,
@@ -1155,7 +1288,7 @@ impl Settings {
         std::fs::write(
             Self::path(),
             format!(
-                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\n",
+                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\n",
                 on_off(self.line_numbers),
                 on_off(self.line_wrap),
                 on_off(self.update_check),
@@ -1166,7 +1299,8 @@ impl Settings {
                     egui::ThemePreference::Light => "light",
                     egui::ThemePreference::Dark => "dark",
                     egui::ThemePreference::System => "windows",
-                }
+                },
+                self.font_size
             ),
         )
     }
