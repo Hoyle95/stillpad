@@ -43,7 +43,9 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);
-            Ok(Box::new(Stillpad::new(files)))
+            let app = Stillpad::new(files);
+            cc.egui_ctx.set_theme(app.settings.theme);
+            Ok(Box::new(app))
         }),
     )
 }
@@ -177,6 +179,7 @@ struct Stillpad {
     update_started: bool,
     update_download: Arc<std::sync::Mutex<Option<Result<PathBuf, String>>>>,
     downloading: bool,
+    theme_open: bool,
     allow_close: bool,
     error: Option<String>,
     focus_editor: bool,
@@ -198,6 +201,7 @@ impl Stillpad {
             update_started: false,
             update_download: Arc::default(),
             downloading: false,
+            theme_open: false,
             allow_close: false,
             error: None,
             focus_editor: true,
@@ -482,7 +486,9 @@ impl Stillpad {
         let downloading = self.downloading;
         let mut install = None;
         let settings = &mut self.settings;
+        let theme_open = &mut self.theme_open;
         let mut changed = false;
+        let mut theme_changed = false;
         egui::Popup::menu(&icon_resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -510,11 +516,54 @@ impl Stillpad {
                 changed |= ui.checkbox(&mut settings.line_numbers, "Line numbers").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 changed |= ui.checkbox(&mut settings.line_wrap, "Line wrap").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 ui.separator();
+                let themes = [
+                    (egui::ThemePreference::System, "Match Windows"),
+                    (egui::ThemePreference::Light, "Light"),
+                    (egui::ThemePreference::Dark, "Dark"),
+                ];
+                let current = themes.iter().find(|(t, _)| *t == settings.theme).map_or("Match Windows", |(_, n)| n);
+                let (row_rect, row) = ui.allocate_exact_size(egui::vec2(210.0, 28.0), egui::Sense::click());
+                if row.hovered() {
+                    ui.painter().rect_filled(row_rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                }
+                let text_color = ui.visuals().text_color();
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                ui.painter().text(row_rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, "Theme", font.clone(), text_color);
+                let arrow_c = row_rect.right_center() - egui::vec2(12.0, 0.0);
+                let arrow = if *theme_open {
+                    vec![arrow_c + egui::vec2(-4.0, 2.5), arrow_c + egui::vec2(4.0, 2.5), arrow_c + egui::vec2(0.0, -2.5)]
+                } else {
+                    vec![arrow_c + egui::vec2(-4.0, -2.5), arrow_c + egui::vec2(4.0, -2.5), arrow_c + egui::vec2(0.0, 2.5)]
+                };
+                ui.painter().add(egui::Shape::convex_polygon(arrow, text_color, Stroke::NONE));
+                ui.painter().text(arrow_c - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, current, font, text_color);
+                if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    *theme_open = !*theme_open;
+                }
+                if *theme_open {
+                    for (choice, name) in themes {
+                        let picked = settings.theme == choice;
+                        let item = ui.add_sized(
+                            [210.0, 24.0],
+                            egui::Button::selectable(picked, format!("   {name}")),
+                        );
+                        if item.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !picked {
+                            settings.theme = choice;
+                            changed = true;
+                            theme_changed = true;
+                            *theme_open = false;
+                        }
+                    }
+                }
+                ui.separator();
                 changed |= ui.checkbox(&mut settings.update_check, "Check for updates daily").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 ui.label(egui::RichText::new("Asks GitHub once a day").small().weak());
             });
         if let Some(tag) = install {
             self.start_update(&tag, &ctx);
+        }
+        if theme_changed {
+            ctx.set_theme(self.settings.theme);
         }
         if changed {
             if let Err(e) = self.settings.save() {
@@ -1041,6 +1090,7 @@ struct Settings {
     update_asked: bool,
     last_update_check: u64,
     latest_release: String,
+    theme: egui::ThemePreference,
 }
 
 impl Default for Settings {
@@ -1052,6 +1102,7 @@ impl Default for Settings {
             update_asked: false,
             last_update_check: 0,
             latest_release: String::new(),
+            theme: egui::ThemePreference::System,
         }
     }
 }
@@ -1077,6 +1128,13 @@ impl Settings {
                     "update_asked" => settings.update_asked = on,
                     "last_update_check" => settings.last_update_check = value.parse().unwrap_or(0),
                     "latest_release" => settings.latest_release = value.to_owned(),
+                    "theme" => {
+                        settings.theme = match value {
+                            "light" => egui::ThemePreference::Light,
+                            "dark" => egui::ThemePreference::Dark,
+                            _ => egui::ThemePreference::System,
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1090,13 +1148,18 @@ impl Settings {
         std::fs::write(
             Self::path(),
             format!(
-                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\n",
+                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\n",
                 on_off(self.line_numbers),
                 on_off(self.line_wrap),
                 on_off(self.update_check),
                 on_off(self.update_asked),
                 self.last_update_check,
-                self.latest_release
+                self.latest_release,
+                match self.theme {
+                    egui::ThemePreference::Light => "light",
+                    egui::ThemePreference::Dark => "dark",
+                    egui::ThemePreference::System => "windows",
+                }
             ),
         )
     }
