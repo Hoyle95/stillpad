@@ -1,6 +1,6 @@
 # Changelog
 
-## Next
+## 0.2.0 (2026-12-20)
 
 - A Theme setting under the stones: Match Windows (the default), Light or Dark.
 - The stones menu shows the version you're on.

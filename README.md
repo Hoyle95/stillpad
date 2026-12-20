@@ -16,7 +16,7 @@
 
 ## Install
 
-Download `Stillpad-installer-0.1.1.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or use winget:
+Download `Stillpad-installer-0.2.0.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or use winget:
 
 ```
 winget install stillpad
@@ -28,7 +28,7 @@ The installer can also make Stillpad your default for text files, or replace Not
 
 ### Portable
 
-Prefer not to install anything? Download `Stillpad-portable-0.1.1.exe` from the same release, put it in a folder of its own, and run it.
+Prefer not to install anything? Download `Stillpad-portable-0.2.0.exe` from the same release, put it in a folder of its own, and run it.
 
 - It's one file: nothing to unpack, nothing installed
 - Your tabs and settings stay beside it, in a `Stillpad data` folder
