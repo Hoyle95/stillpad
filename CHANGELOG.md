@@ -5,6 +5,7 @@
 - A new logo: the same three stones, now shaded. The small stones at the top left, and the icons in the taskbar and Alt+Tab, are drawn smoothly at any display scaling.
 - New installs start with the Windows theme. If you already use Stillpad, your theme stays as it is.
 - New tab, Open, Save and Save as are now at the top of the stones menu, with their shortcuts beside them.
+- Find: press Ctrl+F, or pick Find in the stones menu. Every match is highlighted and counted, Enter or F3 goes to the next one, Shift+Enter or Shift+F3 to the one before, and Escape closes it. Capitals don't matter. Any text you had selected is looked for straight away.
 - The installer shows the stones in both light and dark mode, instead of Inno Setup's own pictures.
 - Replace Notepad now also works on newer Windows 11, where Windows was sending Notepad to its own Store version first. If you already use it, run the installer once by hand to get this: updates never ask for admin.
 - The installer handles Windows account names with &, ^ or % in them, says when Notepad couldn't be replaced, and won't uninstall if that would leave Notepad unable to open.
