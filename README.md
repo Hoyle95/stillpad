@@ -20,7 +20,9 @@
 
 ## Install
 
-Download `Stillpad-installer-0.2.0.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or use winget:
+### Windows
+
+Download `Stillpad-installer-0.3.0.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or use winget:
 
 ```
 winget install stillpad
@@ -30,15 +32,33 @@ It installs just for you, with no admin needed. Windows may say "Windows protect
 
 The installer adds Stillpad to your PATH, so `stillpad notes.txt` works in a new terminal (you can untick this). It can also make Stillpad your default for text files, or replace Notepad everywhere. Both are optional.
 
-### Portable
+### Windows portable
 
-Prefer not to install anything? Download `Stillpad-portable-0.2.0.exe` from the same release, put it in a folder of its own, and run it.
+Prefer not to install anything? Download `Stillpad-portable-0.3.0.exe` from the same release, put it in a folder of its own, and run it.
 
 - It's one file: nothing to unpack, nothing installed
 - Your tabs and settings stay beside it, in a `Stillpad data` folder
 - Nothing is written anywhere else on the PC, so it works from a USB stick
 - It updates itself, like the installed version
 - To remove it, delete the folder
+
+### Mac
+
+Download `Stillpad-mac-0.3.0.zip` from the latest release, open it, and drag Stillpad into Applications. It runs on Apple silicon and Intel Macs, macOS 11 or later.
+
+It isn't signed by Apple yet, so the first time macOS won't open it. Go to **System Settings**, then **Privacy & Security**, and click **Open Anyway** next to Stillpad. After that it opens normally.
+
+### Linux
+
+Download `Stillpad-linux-x86_64-0.3.0.tar.gz` from the latest release, unpack it, and run `./stillpad` from the folder. To add it to your apps menu:
+
+```
+cp stillpad ~/.local/bin/
+cp stillpad.png ~/.local/share/icons/
+cp stillpad.desktop ~/.local/share/applications/
+```
+
+On Mac and Linux, Stillpad tells you when there's an update and opens the download page. It doesn't install the update itself.
 
 ## Features
 

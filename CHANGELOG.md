@@ -1,7 +1,8 @@
 # Changelog
 
-## Next
+## 0.3.0 (2026-12-20)
 
+- Stillpad now runs on Mac (`Stillpad-mac-0.3.0.zip`) and Linux (`Stillpad-linux-x86_64-0.3.0.tar.gz`). On both, Stillpad tells you about updates and opens the download page.
 - `stillpad --version` (or `-v`) prints the version.
 - A Show whitespace setting under the stones: faint dots for spaces and arrows for tabs.
 - A Tab size setting under the stones: how wide a tab looks, from 1 to 8 spaces (4 by default).
