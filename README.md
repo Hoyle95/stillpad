@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
-    <img src="assets/banner.png" alt="Stillpad: Simple &amp; Calm" width="340">
-  </picture>
+  <img src="assets/preview.png" alt="Stillpad: Simple &amp; Calm. The editor in its Everforest dark theme, with three tabs open" width="760">
 </p>
 
 <p align="center">
@@ -11,12 +8,16 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Stillpad in all eight themes: Windows, Everforest, Solarized, Gruvbox, Catppuccin and Rosé Pine in dark and light, then Nord and Dracula" width="760">
-</p>
-
-<p align="center">
   <a href="CHANGELOG.md">Changelog</a> · <a href="NOTICE.md">Licence</a>
 </p>
+
+<details>
+<summary><b>See all eight themes</b></summary>
+<br>
+<p align="center">
+  <img src="assets/screenshot.png" alt="Stillpad in all eight themes: Windows, Everforest, Solarized, Gruvbox, Catppuccin and Rosé Pine in dark and light, then Nord and Dracula" width="760">
+</p>
+</details>
 
 ## Install
 
