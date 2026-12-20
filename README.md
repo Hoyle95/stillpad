@@ -14,6 +14,10 @@
   <img src="assets/screenshot.png" alt="Stillpad with three tabs open" width="760">
 </p>
 
+<p align="center">
+  <a href="CHANGELOG.md">Changelog</a> · <a href="NOTICE.md">Licence</a>
+</p>
+
 ## Install
 
 Download `Stillpad-installer-0.2.0.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or use winget:
@@ -24,7 +28,7 @@ winget install stillpad
 
 It installs just for you, with no admin needed. Windows may say "Windows protected your PC", because the installer isn't signed yet: click **More info**, then **Run anyway**.
 
-The installer can also make Stillpad your default for text files, or replace Notepad everywhere. Both are optional.
+The installer adds Stillpad to your PATH, so `stillpad notes.txt` works in a new terminal (you can untick this). It can also make Stillpad your default for text files, or replace Notepad everywhere. Both are optional.
 
 ### Portable
 
@@ -51,8 +55,10 @@ Click the stones at the top left.
 
 - **Line numbers**: off by default
 - **Line wrap**: on by default
+- **Show whitespace**: off by default; marks spaces with dots and tabs with arrows
 - **Theme**: Match Windows (the default), Light or Dark
 - **Text size**: 15 by default, from 8 to 40
+- **Tab size**: how wide a tab looks, 4 spaces by default, from 1 to 8
 - **Check for updates daily**: asked on first start; it only asks GitHub whether there's a newer version
 
 Settings and open files are both remembered between sessions.
@@ -70,6 +76,8 @@ Settings and open files are both remembered between sessions.
 | Ctrl+Plus, Ctrl+Minus | Bigger or smaller text |
 | Ctrl+0 | Text size back to 15 |
 
-## Changes
+## Get in touch
 
-See the [changelog](CHANGELOG.md).
+Ideas or bugs: [open an issue](https://github.com/Hoyle95/stillpad/issues), or contact me through [my website](https://matthoyle.me/#contact).
+
+If Stillpad is useful to you and you'd like to support it, you can donate through [my website](https://matthoyle.me/) too.

@@ -29,6 +29,7 @@ WizardSmallImageFile=..\assets\installer-small.png
 Compression=lzma2/max
 SolidCompression=yes
 ChangesAssociations=yes
+ChangesEnvironment=yes
 CloseApplications=yes
 RestartApplications=no
 
@@ -44,6 +45,7 @@ FinishedLabel=Stillpad is installed. You can open it from the Start menu.
 
 [Tasks]
 Name: "desktopicon"; Description: "Add a desktop shortcut"; Flags: unchecked
+Name: "addtopath"; Description: "Add Stillpad to your PATH, so you can type stillpad in a terminal"
 Name: "replacenotepad"; Description: "Replace Notepad everywhere: anything that opens Notepad opens Stillpad instead. Asks for admin once. Other Windows accounts on this PC would lose Notepad."; Flags: unchecked
 
 [Files]
@@ -60,6 +62,8 @@ Root: HKCU; Subkey: "Software\Classes\Stillpad.Text\shell\open\command"; ValueTy
 Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Stillpad"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Applications\stillpad.exe\shell\open\command"; ValueType: string; ValueData: """{app}\stillpad.exe"" ""%1"""
 Root: HKCU; Subkey: "Software\Stillpad"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\stillpad.exe"; ValueType: string; ValueData: "{app}\stillpad.exe"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\stillpad.exe"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
 Root: HKCU; Subkey: "Software\Stillpad\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Stillpad"
 Root: HKCU; Subkey: "Software\Stillpad\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "A plain text editor with tabs. Simple and calm."
 Root: HKCU; Subkey: "Software\Stillpad\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\stillpad.exe,0"
@@ -193,12 +197,99 @@ begin
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
 end;
 
+function SameFolder(A, B: String): Boolean;
+begin
+  Result := Lowercase(RemoveBackslashUnlessRoot(Trim(A))) = Lowercase(RemoveBackslashUnlessRoot(Trim(B)));
+end;
+
+function UserPath: String;
+begin
+  if not RegQueryStringValue(HKCU, 'Environment', 'Path', Result) then
+    Result := '';
+end;
+
+function OnPath: Boolean;
+var
+  Rest, Part: String;
+  Cut: Integer;
+begin
+  Result := False;
+  Rest := UserPath;
+  while Rest <> '' do
+  begin
+    Cut := Pos(';', Rest);
+    if Cut = 0 then
+    begin
+      Part := Rest;
+      Rest := '';
+    end
+    else
+    begin
+      Part := Copy(Rest, 1, Cut - 1);
+      Rest := Copy(Rest, Cut + 1, Length(Rest));
+    end;
+    if SameFolder(Part, ExpandConstant('{app}')) then
+    begin
+      Result := True;
+      exit;
+    end;
+  end;
+end;
+
+procedure AddToPath;
+var
+  Current: String;
+begin
+  if OnPath then
+    exit;
+  Current := UserPath;
+  if (Current <> '') and (Current[Length(Current)] <> ';') then
+    Current := Current + ';';
+  RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Current + ExpandConstant('{app}'));
+end;
+
+procedure RemoveFromPath;
+var
+  Rest, Part, Kept: String;
+  Cut: Integer;
+begin
+  if not OnPath then
+    exit;
+  Rest := UserPath;
+  Kept := '';
+  while Rest <> '' do
+  begin
+    Cut := Pos(';', Rest);
+    if Cut = 0 then
+    begin
+      Part := Rest;
+      Rest := '';
+    end
+    else
+    begin
+      Part := Copy(Rest, 1, Cut - 1);
+      Rest := Copy(Rest, Cut + 1, Length(Rest));
+    end;
+    if (Part <> '') and not SameFolder(Part, ExpandConstant('{app}')) then
+    begin
+      if Kept <> '' then
+        Kept := Kept + ';';
+      Kept := Kept + Part;
+    end;
+  end;
+  RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Kept);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Existing: String;
 begin
   if CurStep <> ssPostInstall then
     exit;
+  if WizardIsTaskSelected('addtopath') then
+    AddToPath
+  else
+    RemoveFromPath;
   if WizardIsTaskSelected('replacenotepad') then
   begin
     if not (RegQueryStringValue(HKLM64, IFEOKey, 'Debugger', Existing) and (Existing = DebuggerValue)) then
@@ -210,6 +301,9 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if (CurUninstallStep = usUninstall) and NotepadIsOurs then
+  if CurUninstallStep <> usUninstall then
+    exit;
+  RemoveFromPath;
+  if NotepadIsOurs then
     RunReg('delete "HKLM\' + IFEOKey + '" /v Debugger /f /reg:64');
 end;
