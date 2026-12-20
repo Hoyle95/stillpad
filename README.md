@@ -33,6 +33,8 @@ It installs just for you, with no admin needed. Windows may say "Windows protect
 
 The installer adds Stillpad to your PATH, so `stillpad notes.txt` works in a new terminal (you can untick this). It can also make Stillpad your default for text files, or replace Notepad everywhere. Both are optional.
 
+Replace Notepad is best on a PC only you use. It points Windows' Notepad at the copy of Stillpad in your own folder, so a program running as you could swap that file and gain admin rights the next time Notepad is started as admin.
+
 ### Windows portable
 
 Prefer not to install anything? Download `Stillpad-portable-0.3.0.exe` from the same release, put it in a folder of its own, and run it.
@@ -69,17 +71,17 @@ On Mac and Linux, Stillpad tells you when there's an update and opens the downlo
 - Asks before closing a tab with unsaved changes
 - Keeps each file's line endings
 - Light and dark, following Windows or your choice
-- No title bar, menus or status bar: just your text
+- No title bar or status bar, and one small menu: just your text
 
 ## Settings
 
-Click the stones at the top left.
+Click the stones at the top left. The same menu also has New tab, Open, Save and Save as.
 
 - **Line numbers**: off by default
 - **Line wrap**: on by default
 - **Show whitespace**: off by default; marks spaces with dots and tabs with arrows
 - **Auto save**: off by default; saves a file a second after you stop typing. Untitled tabs aren't saved to disk, but they still come back when you reopen Stillpad
-- **Theme**: Everforest (the default), Windows, Solarized, Gruvbox, Catppuccin, Rosé Pine, Nord or Dracula
+- **Theme**: Windows (the default), Everforest, Solarized, Gruvbox, Catppuccin, Rosé Pine, Nord or Dracula
 - **Mode**: Match Windows (the default), Light or Dark. Nord and Dracula are dark only
 - **Text size**: 15 by default, from 8 to 40
 - **Tab size**: how wide a tab looks, 4 spaces by default, from 1 to 8

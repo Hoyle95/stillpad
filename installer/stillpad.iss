@@ -26,6 +26,9 @@ UninstallDisplayIcon={app}\stillpad.exe
 UninstallDisplayName=Stillpad
 WizardStyle=modern dynamic
 WizardSmallImageFile=..\assets\installer-small.png
+WizardSmallImageFileDynamicDark=..\assets\installer-small.png
+WizardImageFile=..\assets\installer-large.png
+WizardImageFileDynamicDark=..\assets\installer-large-dark.png
 Compression=lzma2/max
 SolidCompression=yes
 ChangesAssociations=yes
@@ -122,11 +125,61 @@ begin
   Result := '"' + ExpandConstant('{app}\stillpad.exe') + '" --replacing-notepad';
 end;
 
-function NotepadIsOurs: Boolean;
+function NotepadKeys: TArrayOfString;
+var
+  Names: TArrayOfString;
+  I, N: Integer;
+  FullPath: String;
+begin
+  SetArrayLength(Result, 1);
+  Result[0] := IFEOKey;
+  N := 1;
+  if RegGetSubkeyNames(HKLM64, IFEOKey, Names) then
+    for I := 0 to GetArrayLength(Names) - 1 do
+      if RegQueryStringValue(HKLM64, IFEOKey + '\' + Names[I], 'FilterFullPath', FullPath) then
+      begin
+        SetArrayLength(Result, N + 1);
+        Result[N] := IFEOKey + '\' + Names[I];
+        N := N + 1;
+      end;
+end;
+
+function IsOurs(Key: String): Boolean;
 var
   Existing: String;
 begin
-  Result := RegQueryStringValue(HKLM64, IFEOKey, 'Debugger', Existing) and (Pos('stillpad.exe', Lowercase(Existing)) > 0);
+  Result := RegQueryStringValue(HKLM64, Key, 'Debugger', Existing) and (Pos('stillpad.exe', Lowercase(Existing)) > 0);
+end;
+
+function NotepadIsOurs: Boolean;
+var
+  Keys: TArrayOfString;
+  I: Integer;
+begin
+  Result := False;
+  Keys := NotepadKeys;
+  for I := 0 to GetArrayLength(Keys) - 1 do
+    if IsOurs(Keys[I]) then
+    begin
+      Result := True;
+      exit;
+    end;
+end;
+
+function NotepadFullyOurs: Boolean;
+var
+  Keys: TArrayOfString;
+  I: Integer;
+  Existing: String;
+begin
+  Result := True;
+  Keys := NotepadKeys;
+  for I := 0 to GetArrayLength(Keys) - 1 do
+    if not (RegQueryStringValue(HKLM64, Keys[I], 'Debugger', Existing) and (Existing = DebuggerValue)) then
+    begin
+      Result := False;
+      exit;
+    end;
 end;
 
 procedure GetSystemTimeAsFileTime(var Time: TFileTime);
@@ -160,14 +213,63 @@ end;
 
 function ReopenAfterUpdate: Boolean;
 begin
-  Result := UpdatingFromApp;
+  Result := UpdatingFromApp or SessionJustSaved;
 end;
 
-procedure RunReg(Params: String);
+function ForCmd(S: String): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 1 to Length(S) do
+  begin
+    if Pos(S[I], '^&|<>()%') > 0 then
+      Result := Result + '^';
+    Result := Result + S[I];
+  end;
+end;
+
+procedure RunElevated(Commands: String);
 var
   Code: Integer;
 begin
-  ShellExec('runas', ExpandConstant('{sys}\reg.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if Commands <> '' then
+    ShellExec('runas', ExpandConstant('{cmd}'), '/d /v:off /c ' + Commands, '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+procedure ReplaceNotepad;
+var
+  Keys: TArrayOfString;
+  I: Integer;
+  Commands: String;
+begin
+  Keys := NotepadKeys;
+  Commands := '';
+  for I := 0 to GetArrayLength(Keys) - 1 do
+  begin
+    if Commands <> '' then
+      Commands := Commands + ' & ';
+    Commands := Commands + 'reg add "HKLM\' + Keys[I] + '" /v Debugger /t REG_SZ /d "\"' + ForCmd(ExpandConstant('{app}\stillpad.exe')) + '\" --replacing-notepad" /f /reg:64';
+  end;
+  RunElevated(Commands);
+end;
+
+procedure GiveNotepadBack;
+var
+  Keys: TArrayOfString;
+  I: Integer;
+  Commands: String;
+begin
+  Keys := NotepadKeys;
+  Commands := '';
+  for I := 0 to GetArrayLength(Keys) - 1 do
+    if IsOurs(Keys[I]) then
+    begin
+      if Commands <> '' then
+        Commands := Commands + ' & ';
+      Commands := Commands + 'reg delete "HKLM\' + Keys[I] + '" /v Debugger /f /reg:64';
+    end;
+  RunElevated(Commands);
 end;
 
 procedure OpenDefaultApps(Sender: TObject);
@@ -281,8 +383,6 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  Existing: String;
 begin
   if CurStep <> ssPostInstall then
     exit;
@@ -290,20 +390,37 @@ begin
     AddToPath
   else
     RemoveFromPath;
+  if WizardSilent then
+    exit;
   if WizardIsTaskSelected('replacenotepad') then
   begin
-    if not (RegQueryStringValue(HKLM64, IFEOKey, 'Debugger', Existing) and (Existing = DebuggerValue)) then
-      RunReg('add "HKLM\' + IFEOKey + '" /v Debugger /t REG_SZ /d "\"' + ExpandConstant('{app}\stillpad.exe') + '\" --replacing-notepad" /f /reg:64');
+    if not NotepadFullyOurs then
+    begin
+      ReplaceNotepad;
+      if not NotepadFullyOurs then
+        MsgBox('Notepad was not replaced. Windows did not give permission, or the change failed. Stillpad itself is installed and works. To try again, run this installer again.', mbInformation, MB_OK);
+    end;
   end
-  else if NotepadIsOurs and not WizardSilent then
-    RunReg('delete "HKLM\' + IFEOKey + '" /v Debugger /f /reg:64');
+  else if NotepadIsOurs then
+  begin
+    GiveNotepadBack;
+    if NotepadIsOurs then
+      MsgBox('Notepad still opens Stillpad. Windows did not give permission to change it back, or the change failed. To try again, run this installer again.', mbInformation, MB_OK);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep <> usUninstall then
     exit;
-  RemoveFromPath;
   if NotepadIsOurs then
-    RunReg('delete "HKLM\' + IFEOKey + '" /v Debugger /f /reg:64');
+  begin
+    GiveNotepadBack;
+    if NotepadIsOurs then
+    begin
+      SuppressibleMsgBox('Stillpad was not removed. Notepad on this PC still opens Stillpad, and Windows did not give permission to change that back. Removing Stillpad now would leave Notepad unable to open. Run the uninstaller again and choose Yes when Windows asks.', mbError, MB_OK, IDOK);
+      Abort;
+    end;
+  end;
+  RemoveFromPath;
 end;

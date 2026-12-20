@@ -24,6 +24,9 @@ const MAX_TAB_SIZE: u32 = 8;
 const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 const AUTO_SAVE_DELAY: f64 = 1.0;
 const SESSION_DELAY: f64 = 2.0;
+const GONE_CHECK: f64 = 5.0;
+const MESSAGE_KEY_DELAY: f64 = 0.5;
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn main() -> eframe::Result {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -75,7 +78,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([420.0, 260.0])
             .with_drag_and_drop(true)
             .with_decorations(false)
-            .with_icon(Arc::new(app_icon())),
+            .with_icon(Arc::new(if cfg!(windows) { egui::IconData::default() } else { app_icon() })),
         ..Default::default()
     };
     eframe::run_native(
@@ -467,11 +470,14 @@ fn encode(text: &str, encoding: Encoding) -> Option<Vec<u8>> {
     })
 }
 
-type Stamp = (u128, u64);
+type Stamp = (i128, u64);
 
 fn stamp_of(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let modified = match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => after.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
+    };
     Some((modified, meta.len()))
 }
 
@@ -585,7 +591,18 @@ fn owned_by_someone_else(_target: &Path, _tmp: &Path) -> bool {
 }
 
 fn check_written(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if std::fs::read(target)? != bytes {
+    let mut tries = 0;
+    let on_disk = loop {
+        match std::fs::read(target) {
+            Ok(b) => break b,
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if on_disk != bytes {
         return Err(std::io::Error::other("the file on disk doesn't match what was saved"));
     }
     Ok(())
@@ -620,7 +637,9 @@ fn write_in_place_safely(target: &Path, bytes: &[u8], copy: Option<PathBuf>) -> 
         None => {
             let dir = data_dir();
             std::fs::create_dir_all(&dir)?;
-            let c = dir.join(format!("saving-{}.tmp", std::process::id()));
+            static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let c = dir.join(format!("saving-{}-{n}.tmp", std::process::id()));
             stage(private_options().open(&c)?, &c, bytes)?;
             c
         }
@@ -632,12 +651,28 @@ fn write_in_place_safely(target: &Path, bytes: &[u8], copy: Option<PathBuf>) -> 
             return Err(e);
         }
     };
-    let kept = |e: std::io::Error| std::io::Error::other(format!("{e}. Your text is safe in {}", copy.display()));
+    static LEFT: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+    let kept = |e: std::io::Error| {
+        if let Ok(mut left) = LEFT.lock() {
+            left.push((target.to_path_buf(), copy.clone()));
+        }
+        std::io::Error::other(format!("{e}. Your text is safe in {}", copy.display()))
+    };
     file.write_all(bytes).and_then(|_| file.sync_all()).map_err(kept)?;
     drop(file);
     sync_folder(target);
     check_written(target, bytes).map_err(kept)?;
     let _ = std::fs::remove_file(&copy);
+    if let Ok(mut left) = LEFT.lock() {
+        left.retain(|(t, c)| {
+            if t == target {
+                let _ = std::fs::remove_file(c);
+                false
+            } else {
+                true
+            }
+        });
+    }
     Ok(())
 }
 
@@ -648,7 +683,12 @@ fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = target.with_file_name(format!(".{name}.stillpad-{}.tmp", std::process::id()));
-    let file = match private_options().open(&tmp) {
+    let created = if target.exists() {
+        private_options().open(&tmp)
+    } else {
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)
+    };
+    let file = match created {
         Ok(f) => f,
         Err(_) => return write_in_place_safely(&target, bytes, None),
     };
@@ -675,7 +715,20 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let written = private_options().open(&tmp).and_then(|file| stage(file, &tmp, bytes));
-    if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+    let renamed = written.and_then(|_| {
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => break Ok(()),
+                Err(_) if tries < 5 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    });
+    if let Err(e) = renamed {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -940,8 +993,12 @@ struct Stillpad {
     incoming: Incoming,
     was_focused: bool,
     last_title: String,
-    icon: Option<egui::TextureHandle>,
+    icon: Option<(usize, egui::TextureHandle)>,
     on_edge: bool,
+    icons_set: bool,
+    gone_checked_at: f64,
+    conflict_close: bool,
+    message_since: Option<f64>,
 }
 
 impl Stillpad {
@@ -978,9 +1035,16 @@ impl Stillpad {
             last_title: String::new(),
             icon: None,
             on_edge: false,
+            icons_set: !cfg!(windows),
+            gone_checked_at: f64::NEG_INFINITY,
+            conflict_close: false,
+            message_since: None,
         };
         if let Some(n) = notice {
             app.say(n);
+        }
+        if use_session {
+            tidy_leftovers();
         }
         if use_session && std::fs::read_dir(recovered_dir()).is_ok_and(|mut d| d.next().is_some()) {
             app.say(format!(
@@ -989,7 +1053,12 @@ impl Stillpad {
             ));
         }
         if use_session {
-            match load_session(&mut app.next_id) {
+            let mut note = None;
+            let loaded = load_session_noting(&mut app.next_id, &mut note);
+            if let Some(n) = note {
+                app.say(n);
+            }
+            match loaded {
                 Ok(Some((docs, active, missing))) => {
                     app.docs = docs;
                     app.active = active;
@@ -1267,6 +1336,30 @@ impl Stillpad {
         }
     }
 
+    fn watch_gone(&mut self, ctx: &egui::Context) {
+        let now = self.now();
+        if now - self.gone_checked_at < GONE_CHECK {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(GONE_CHECK - (now - self.gone_checked_at)));
+            return;
+        }
+        self.gone_checked_at = now;
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(GONE_CHECK));
+        if self.allow_close || self.quit {
+            return;
+        }
+        let mut changed = false;
+        for doc in &mut self.docs {
+            if doc.gone || doc.dirty() {
+                continue;
+            }
+            doc.check_gone();
+            changed |= doc.gone;
+        }
+        if changed {
+            self.touch();
+        }
+    }
+
     fn reload_changed(&mut self) {
         self.mark_gone();
         let mut reloaded = false;
@@ -1322,6 +1415,11 @@ impl Stillpad {
     }
 
     fn run_file_action(&mut self, action: FileAction, frame: &eframe::Frame) {
+        self.flush_session();
+        if cfg!(test) {
+            self.pending = Some(action);
+            return;
+        }
         match action {
             FileAction::Open => {
                 if let Some(paths) = rfd::FileDialog::new()
@@ -1368,6 +1466,7 @@ impl Stillpad {
             (Some(path), false) => {
                 if self.docs[i].changed_on_disk() {
                     self.conflict = Some(id);
+                    self.conflict_close = close_after;
                     return false;
                 }
                 self.write_doc(i, path, SaveHow::Manual, close_after)
@@ -1425,8 +1524,13 @@ impl Stillpad {
             Err(WriteError::Failed(e)) => {
                 if auto {
                     self.auto_paused.insert(id);
+                    self.say(format!(
+                        "Couldn't save {}, so auto save stopped for it. Your text is still in the tab. Press Ctrl+S to try again.\n\n{e}",
+                        path.display()
+                    ));
+                } else {
+                    self.say(format!("Couldn't save {}\n\n{e}", path.display()));
                 }
-                self.say(format!("Couldn't save {}\n\n{e}", path.display()));
                 false
             }
         }
@@ -1458,6 +1562,7 @@ impl Stillpad {
             if self.docs[i].changed_on_disk() {
                 self.auto_paused.insert(id);
                 self.conflict = Some(id);
+                self.conflict_close = false;
                 return;
             }
             if !self.write_doc(i, path, SaveHow::Auto, false) {
@@ -1487,6 +1592,8 @@ impl Stillpad {
                 if self.use_session {
                     let _ = std::fs::remove_file(session_path().with_extension("bak"));
                     let _ = std::fs::remove_file(session_path());
+                } else {
+                    self.clear_recovery();
                 }
                 self.allow_close = true;
                 self.quit = true;
@@ -1509,6 +1616,11 @@ impl Stillpad {
         let ctrl = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
         let ctrl_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
         let pressed = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
+        if !cfg!(target_os = "macos") {
+            for key in [Key::H, Key::K, Key::U] {
+                ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, key));
+            }
+        }
 
         if pressed(ctrl_shift(Key::S)) {
             self.save(self.active, true, false);
@@ -1579,23 +1691,19 @@ impl Stillpad {
             rect.min + Vec2::splat(icon_gap),
             Vec2::splat(TAB_BAR_HEIGHT - icon_gap * 2.0),
         );
-        let tex = self.icon.get_or_insert_with(|| {
+        let ppp = ctx.pixels_per_point();
+        let icon_px = ((26.0 * ppp).round() as usize).max(1);
+        if self.icon.as_ref().is_none_or(|(px, _)| *px != icon_px) {
             let icon = app_icon();
-            ctx.load_texture(
-                "app-icon",
-                egui::ColorImage::from_rgba_unmultiplied(
-                    [icon.width as usize, icon.height as usize],
-                    &icon.rgba,
-                ),
-                egui::TextureOptions {
-                    mipmap_mode: Some(egui::TextureFilter::Linear),
-                    ..egui::TextureOptions::LINEAR
-                },
-            )
-        });
+            let image = shrink_icon(&icon.rgba, icon.width as usize, icon.height as usize, icon_px);
+            self.icon = Some((icon_px, ctx.load_texture("app-icon", image, egui::TextureOptions::NEAREST)));
+        }
+        let tex = &self.icon.as_ref().expect("icon texture").1;
         let icon_resp = ui.interact(icon_rect, ui.scope_id().with("icon"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let icon_draw = egui::Rect::from_center_size(icon_rect.center(), Vec2::splat(26.0));
+        let icon_size = icon_px as f32 / ppp;
+        let icon_min = ((icon_rect.center() - Vec2::splat(icon_size / 2.0)) * ppp).round() / ppp;
+        let icon_draw = egui::Rect::from_min_size(icon_min, Vec2::splat(icon_size));
         if icon_resp.hovered() {
             ui.painter().rect_filled(icon_rect, 6.0, p.button_hover);
         }
@@ -1617,6 +1725,7 @@ impl Stillpad {
         let mut changed = false;
         let mut theme_changed = false;
         let mut tab_changed = false;
+        let mut file_action = None;
         egui::Popup::menu(&icon_resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -1641,6 +1750,20 @@ impl Stillpad {
                     ui.add_space(4.0);
                     ui.separator();
                 }
+                let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+                let items = [
+                    (MenuFile::New, "New tab", format!("{key}+N")),
+                    (MenuFile::Open, "Open…", format!("{key}+O")),
+                    (MenuFile::Save, "Save", format!("{key}+S")),
+                    (MenuFile::SaveAs, "Save as…", format!("{key}+Shift+S")),
+                ];
+                for (action, label, shortcut) in items {
+                    if menu_item(ui, label, &shortcut).clicked() {
+                        file_action = Some(action);
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 changed |= ui.checkbox(&mut settings.line_numbers, "Line numbers").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 changed |= ui.checkbox(&mut settings.line_wrap, "Line wrap").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 changed |= ui.checkbox(&mut settings.show_whitespace, "Show whitespace").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
@@ -1687,6 +1810,20 @@ impl Stillpad {
             });
         if let Some(tag) = install {
             self.start_update(&tag, &ctx);
+        }
+        if file_action.is_some() {
+            self.focus_editor = true;
+        }
+        match file_action {
+            Some(MenuFile::New) => self.new_tab(),
+            Some(MenuFile::Open) => self.pending = Some(FileAction::Open),
+            Some(MenuFile::Save) => {
+                self.save(self.active, false, false);
+            }
+            Some(MenuFile::SaveAs) => {
+                self.save(self.active, true, false);
+            }
+            None => {}
         }
         if theme_changed {
             self.settings.scheme.make_current();
@@ -1801,7 +1938,7 @@ impl Stillpad {
                         ui.painter().rect_filled(r, 5.0, p.button_hover);
                     }
                     draw_plus(ui.painter(), r.center(), 6.0, p.text_dim);
-                    if plus_resp.on_hover_text("New tab (Ctrl+N)").clicked() {
+                    if plus_resp.on_hover_text(if cfg!(target_os = "macos") { "New tab (Cmd+N)" } else { "New tab (Ctrl+N)" }).clicked() {
                         self.new_tab();
                     }
                 });
@@ -1906,6 +2043,7 @@ impl Stillpad {
         let line_numbers = self.settings.line_numbers;
         let line_wrap = self.settings.line_wrap;
         let show_whitespace = self.settings.show_whitespace;
+        let dialog = self.has_dialog();
         let doc = &mut self.docs[self.active];
         let doc_id = doc.id;
         let id = egui::Id::unique(("editor", doc.id));
@@ -1944,6 +2082,7 @@ impl Stillpad {
                     let left = if line_numbers { 12 } else { 16 };
                     let mut edit = egui::TextEdit::multiline(&mut doc.text)
                         .id(id)
+                        .interactive(!dialog)
                         .font(font.clone())
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
                             left,
@@ -1953,7 +2092,7 @@ impl Stillpad {
                         }))
                         .desired_width(f32::INFINITY)
                         .min_size(ui.available_size())
-                        .lock_focus(true);
+                        .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true });
                     edit = edit.layouter(&mut layouter);
                     let out = edit.show(ui);
                     if line_numbers {
@@ -2020,7 +2159,7 @@ impl Stillpad {
                         self.edited_at.insert(doc_id, self.started.elapsed().as_secs_f64());
                         self.session_changed = true;
                     }
-                    if self.focus_editor {
+                    if self.focus_editor && !dialog {
                         out.response.response.request_focus();
                         self.focus_editor = false;
                     }
@@ -2029,14 +2168,21 @@ impl Stillpad {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.errors.is_empty() {
+            self.message_since = None;
+        }
         if let Some(msg) = self.errors.first().cloned() {
+            let now = ctx.input(|i| i.time);
+            let since = *self.message_since.get_or_insert(now);
+            let keys = now - since >= MESSAGE_KEY_DELAY && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape));
             egui::Modal::new(egui::Id::unique("error")).show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(msg);
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(dialog_button("OK")).clicked() || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
+                    if ui.add(dialog_button("OK")).clicked() || keys {
                         self.errors.remove(0);
+                        self.message_since = None;
                         self.focus_editor = true;
                     }
                 });
@@ -2114,9 +2260,10 @@ impl Stillpad {
             if let Some(overwrite) = answer {
                 self.conflict = None;
                 self.focus_editor = true;
+                let close_after = std::mem::take(&mut self.conflict_close);
                 if overwrite {
                     if let Some(path) = self.docs[i].path.clone() {
-                        self.write_doc(i, path, SaveHow::Manual, false);
+                        self.write_doc(i, path, SaveHow::Manual, close_after);
                     }
                 } else {
                     self.auto_paused.insert(doc_id);
@@ -2258,6 +2405,7 @@ impl eframe::App for Stillpad {
         self.was_focused = focused;
         self.check_for_updates(ctx);
         self.finish_update(ctx);
+        self.watch_gone(ctx);
         self.auto_save(ctx);
         self.keep_session(ctx);
     }
@@ -2274,6 +2422,9 @@ impl eframe::App for Stillpad {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !self.icons_set {
+            self.icons_set = set_window_icons();
+        }
 
         let dropped: Vec<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
@@ -2323,8 +2474,64 @@ impl eframe::App for Stillpad {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MenuFile {
+    New,
+    Open,
+    Save,
+    SaveAs,
+}
+
+fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = palette(ui.ctx().theme());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 5.0, p.button_hover);
+    }
+    let font = FontId::proportional(13.0);
+    ui.painter().text(egui::pos2(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, label, font, p.text);
+    ui.painter().text(
+        egui::pos2(rect.right() - 6.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        shortcut,
+        FontId::proportional(12.0),
+        p.text_dim,
+    );
+    resp
+}
+
 fn recovered_dir() -> PathBuf {
     data_dir().join("Recovered")
+}
+
+fn tidy_leftovers() {
+    let Ok(entries) = std::fs::read_dir(data_dir()) else { return };
+    let old = |e: &std::fs::DirEntry| {
+        e.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= LEFTOVER_AGE)
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !old(&entry) {
+            continue;
+        }
+        if name.starts_with("session.tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        } else if name.starts_with("saving-") && name.ends_with(".tmp") {
+            let dir = recovered_dir();
+            if std::fs::create_dir_all(&dir).is_err() {
+                continue;
+            }
+            let stem = name.trim_end_matches(".tmp");
+            let to = (1..1000)
+                .map(|n| dir.join(if n == 1 { format!("interrupted {stem}.txt") } else { format!("interrupted {stem} ({n}).txt") }))
+                .find(|p| !p.exists());
+            if let Some(to) = to {
+                let _ = std::fs::rename(entry.path(), to);
+            }
+        }
+    }
 }
 
 fn recover(docs: &[Doc]) -> std::io::Result<Vec<PathBuf>> {
@@ -2353,6 +2560,43 @@ fn exit_soon() {
         std::thread::sleep(std::time::Duration::from_secs(3));
         std::process::exit(0);
     });
+}
+
+fn shrink_icon(rgba: &[u8], width: usize, height: usize, size: usize) -> egui::ColorImage {
+    let mut out = vec![0u8; size * size * 4];
+    let sx = width as f64 / size as f64;
+    let sy = height as f64 / size as f64;
+    for oy in 0..size {
+        let y0 = oy as f64 * sy;
+        let y1 = y0 + sy;
+        for ox in 0..size {
+            let x0 = ox as f64 * sx;
+            let x1 = x0 + sx;
+            let mut sum = [0.0f64; 4];
+            let mut area = 0.0;
+            for y in (y0.floor() as usize)..(y1.ceil() as usize).min(height) {
+                let wy = (y1.min(y as f64 + 1.0) - y0.max(y as f64)).max(0.0);
+                for x in (x0.floor() as usize)..(x1.ceil() as usize).min(width) {
+                    let w = wy * (x1.min(x as f64 + 1.0) - x0.max(x as f64)).max(0.0);
+                    let i = (y * width + x) * 4;
+                    let a = rgba[i + 3] as f64 / 255.0;
+                    sum[0] += rgba[i] as f64 * a * w;
+                    sum[1] += rgba[i + 1] as f64 * a * w;
+                    sum[2] += rgba[i + 2] as f64 * a * w;
+                    sum[3] += a * w;
+                    area += w;
+                }
+            }
+            let o = (oy * size + ox) * 4;
+            if area > 0.0 && sum[3] > 0.0 {
+                for c in 0..3 {
+                    out[o + c] = (sum[c] / sum[3]).round().clamp(0.0, 255.0) as u8;
+                }
+                out[o + 3] = (sum[3] / area * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([size, size], &out)
 }
 
 fn app_icon() -> egui::IconData {
@@ -2566,7 +2810,7 @@ impl Default for Settings {
             show_whitespace: false,
             auto_save: false,
             tab_size: TAB_SIZE,
-            scheme: Scheme::Everforest,
+            scheme: Scheme::Windows,
         }
     }
 }
@@ -2581,6 +2825,7 @@ impl Settings {
         let Ok(text) = std::fs::read_to_string(Self::path()) else {
             return settings;
         };
+        settings.scheme = Scheme::Everforest;
         for line in text.lines() {
             if let Some((key, value)) = line.split_once('=') {
                 let value = value.trim();
@@ -2691,7 +2936,7 @@ fn save_session(docs: &[Doc], active: usize) -> std::io::Result<()> {
         let backup = path.with_extension("bak");
         let _ = std::fs::remove_file(&backup);
         if std::fs::hard_link(&path, &backup).is_err() {
-            std::fs::copy(&path, &backup)?;
+            let _ = std::fs::copy(&path, &backup);
         }
     }
     write_private(&path, &out)
@@ -2700,7 +2945,7 @@ fn save_session(docs: &[Doc], active: usize) -> std::io::Result<()> {
 struct SavedTab {
     path: Option<PathBuf>,
     crlf: bool,
-    encoding: Encoding,
+    encoding: Option<Encoding>,
     stamp: Option<Stamp>,
     text: Option<String>,
 }
@@ -2721,10 +2966,10 @@ fn parse_session(data: &[u8]) -> Option<(Vec<SavedTab>, usize)> {
         let text = || String::from_utf8(value.clone()).ok();
         match name.as_str() {
             "active" => active = text()?.parse().unwrap_or(0),
-            "tab" => tabs.push(SavedTab { path: None, crlf: true, encoding: Encoding::Utf8, stamp: None, text: None }),
+            "tab" => tabs.push(SavedTab { path: None, crlf: true, encoding: None, stamp: None, text: None }),
             "path" => tabs.last_mut()?.path = Some(path_from_bytes(&value)),
             "crlf" => tabs.last_mut()?.crlf = value == b"1",
-            "enc" => tabs.last_mut()?.encoding = Encoding::from_key(&text()?),
+            "enc" => tabs.last_mut()?.encoding = Some(Encoding::from_key(&text()?)),
             "stamp" => {
                 let v = text()?;
                 let (m, l) = v.split_once(' ')?;
@@ -2760,7 +3005,12 @@ fn read_session_file(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
+#[cfg(test)]
 fn load_session(next_id: &mut u64) -> Result<Option<(Vec<Doc>, usize, Vec<String>)>, SessionError> {
+    load_session_noting(next_id, &mut None)
+}
+
+fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<Option<(Vec<Doc>, usize, Vec<String>)>, SessionError> {
     let path = session_path();
     let backup = path.with_extension("bak");
     let from_backup = || std::fs::read(&backup).ok().and_then(|d| parse_session(&d));
@@ -2768,10 +3018,21 @@ fn load_session(next_id: &mut u64) -> Result<Option<(Vec<Doc>, usize, Vec<String
         Ok(data) => match parse_session(&data) {
             Some(p) => Some(p),
             None => {
-                let kept = path.with_extension("unreadable");
-                let _ = std::fs::rename(&path, &kept);
+                let kept = (1..1000)
+                    .map(|n| path.with_extension(if n == 1 { "unreadable".to_owned() } else { format!("unreadable-{n}") }))
+                    .find(|p| !p.exists())
+                    .unwrap_or_else(|| path.with_extension("unreadable"));
+                if std::fs::rename(&path, &kept).is_err() {
+                    let _ = std::fs::copy(&path, &kept);
+                }
                 match from_backup() {
-                    Some(p) => Some(p),
+                    Some(p) => {
+                        *note = Some(format!(
+                            "Stillpad couldn't read the tabs it kept last, so it opened the copy from just before. Anything newer may be in the unreadable file, kept at:\n\n{}",
+                            kept.display()
+                        ));
+                        Some(p)
+                    }
                     None => {
                         return Err(SessionError {
                             message: format!(
@@ -2823,16 +3084,18 @@ fn load_session(next_id: &mut u64) -> Result<Option<(Vec<Doc>, usize, Vec<String
                 let disk_stamp = on_disk.as_ref().and_then(|d| d.stamp);
                 let disk_unknown = tab.stamp.is_some() && disk_stamp.is_some() && tab.stamp != disk_stamp;
                 let stamp = tab.stamp.or(disk_stamp);
+                let disk_hash = if disk_unknown { None } else { on_disk.as_ref().and_then(|d| d.disk_hash) };
+                let encoding = tab.encoding.or(on_disk.as_ref().map(|d| d.encoding)).unwrap_or(Encoding::Utf8);
                 Doc {
                     path: Some(p),
                     text,
                     saved_text,
                     crlf: tab.crlf,
-                    encoding: tab.encoding,
+                    encoding,
                     stamp,
                     gone,
                     disk_unknown,
-                    disk_hash: None,
+                    disk_hash,
                     mixed_eol: false,
                     id,
                 }
@@ -2841,7 +3104,7 @@ fn load_session(next_id: &mut u64) -> Result<Option<(Vec<Doc>, usize, Vec<String
                 let mut doc = Doc::new(id);
                 doc.text = text;
                 doc.crlf = tab.crlf;
-                doc.encoding = tab.encoding;
+                doc.encoding = tab.encoding.unwrap_or(Encoding::Utf8);
                 doc
             }
             (None, None) => continue,
@@ -3024,6 +3287,40 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
+unsafe extern "system" {
+    fn GetActiveWindow() -> isize;
+    fn GetWindow(window: isize, relation: u32) -> isize;
+    fn GetModuleHandleW(name: *const u16) -> isize;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn LoadImageW(instance: isize, name: *const u16, kind: u32, width: i32, height: i32, flags: u32) -> isize;
+    fn SendMessageW(window: isize, message: u32, wparam: usize, lparam: isize) -> isize;
+}
+
+#[cfg(windows)]
+fn set_window_icons() -> bool {
+    unsafe {
+        let window = GetActiveWindow();
+        if window == 0 || GetWindow(window, 4) != 0 {
+            return false;
+        }
+        let module = GetModuleHandleW(std::ptr::null());
+        for (which, metric) in [(1usize, 11), (0usize, 49)] {
+            let size = GetSystemMetrics(metric);
+            let icon = LoadImageW(module, std::ptr::without_provenance::<u16>(1), 1, size, size, 0);
+            if icon != 0 {
+                SendMessageW(window, 0x0080, which, icon);
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn set_window_icons() -> bool {
+    true
+}
+
+#[cfg(windows)]
 fn allow_foreground() {
     unsafe { AllowSetForegroundWindow(u32::MAX) };
 }
@@ -3166,7 +3463,17 @@ mod tests {
     }
 
     fn sandbox(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join("stillpad-tests").join(format!("{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join("stillpad-tests");
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        SWEEP.call_once(|| {
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                if entry.metadata().and_then(|m| m.modified()).is_ok_and(|m| m < old) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        });
+        let dir = root.join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("data")).unwrap();
         DATA.with(|d| *d.borrow_mut() = Some(dir.join("data")));
@@ -3335,8 +3642,8 @@ mod tests {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         let dir = sandbox("windows-files");
         let h = dir.join("hidden.txt");
-        std::fs::write(&h, "old").unwrap();
-        assert!(std::process::Command::new("attrib").arg("+h").arg(&h).status().unwrap().success());
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().write(true).create_new(true).attributes(0x2).open(&h).unwrap(), b"old").unwrap();
+        assert!(std::fs::metadata(&h).unwrap().file_attributes() & 0x2 != 0);
         assert!(write_file(&h, b"new text").is_ok());
         assert_eq!(std::fs::read_to_string(&h).unwrap(), "new text");
         assert!(std::fs::metadata(&h).unwrap().file_attributes() & 0x2 != 0, "lost the hidden attribute");
@@ -3364,12 +3671,10 @@ mod tests {
         std::fs::write(&f, "one").unwrap();
         let mut doc = Doc::open(&f, 1).unwrap();
         assert!(!doc.changed_on_disk());
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        std::fs::write(&f, "two!").unwrap();
+        changed_elsewhere(&f, b"two!");
         assert!(doc.changed_on_disk());
         let mut same = Doc::open(&f, 2).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        std::fs::write(&f, "two!").unwrap();
+        changed_elsewhere(&f, b"two!");
         assert!(!same.changed_on_disk(), "a touched but unchanged file isn't a conflict");
     }
 
@@ -3422,8 +3727,7 @@ mod tests {
         let mut a = Doc::open(&f, 1).unwrap();
         a.text = "v1 plus my edit".into();
         save_session(&[a], 0).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        std::fs::write(&f, "v2 from elsewhere").unwrap();
+        changed_elsewhere(&f, b"v2 from elsewhere");
         let mut next = 0;
         let (mut docs, _, _) = load_session(&mut next).unwrap().unwrap();
         assert_eq!(docs[0].text, "v1 plus my edit");
@@ -3735,8 +4039,7 @@ mod tests {
         let f = dir.join("a.txt");
         std::fs::write(&f, "a\r\nb").unwrap();
         let mut doc = Doc::open(&f, 1).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        std::fs::write(&f, "a\nb").unwrap();
+        changed_elsewhere(&f, b"a\nb");
         assert!(doc.changed_on_disk());
     }
 
@@ -3748,8 +4051,7 @@ mod tests {
         let mut a = Doc::open(&f, 1).unwrap();
         a.text = "new".into();
         save_session(std::slice::from_ref(&a), 0).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        std::fs::write(&f, "new").unwrap();
+        changed_elsewhere(&f, b"new");
         let mut next = 0;
         let (mut docs, _, _) = load_session(&mut next).unwrap().unwrap();
         assert!(!docs[0].dirty());
@@ -3767,10 +4069,15 @@ mod tests {
         a.text = "newest".into();
         save_session(std::slice::from_ref(&a), 0).unwrap();
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(session_path()).unwrap();
-        let app = app(Vec::new(), true);
+        let mut app = app(Vec::new(), true);
         drop(held);
         assert!(!app.use_session, "must not overwrite a session it couldn't read");
         assert!(!app.errors.is_empty());
+        app.docs[0].text = "typed in the window without a session".into();
+        app.touch();
+        app.flush_session();
+        app.save_session_now();
+        eframe::App::on_exit(&mut app);
         let mut next = 0;
         let (docs, _, _) = load_session(&mut next).unwrap().unwrap();
         assert_eq!(docs[0].text, "newest");
@@ -3837,5 +4144,1529 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert!(out.ends_with('…'), "{out:?}");
+    }
+
+    fn window_state(focused: bool, closing: bool) -> egui::RawInput {
+        let mut info = egui::ViewportInfo { focused: Some(focused), ..Default::default() };
+        if closing {
+            info.events.push(egui::ViewportEvent::Close);
+        }
+        let mut raw = egui::RawInput { focused, ..Default::default() };
+        raw.viewports.insert(egui::ViewportId::ROOT, info);
+        raw
+    }
+
+    fn tick(app: &mut Stillpad, ctx: &egui::Context, focused: bool, closing: bool) -> Vec<ViewportCommand> {
+        let mut frame = eframe::Frame::_new_kittest();
+        let out = ctx.run_logic(&window_state(focused, closing), |ctx| eframe::App::logic(app, ctx, &mut frame));
+        out.viewport_commands.values().flatten().cloned().collect()
+    }
+
+    fn changed_elsewhere(path: &Path, bytes: &[u8]) {
+        let before = std::fs::metadata(path).unwrap().modified().unwrap();
+        std::fs::write(path, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(before + std::time::Duration::from_secs(5)).unwrap();
+    }
+
+    fn kept() -> Vec<(Option<PathBuf>, String, bool)> {
+        let mut next = 0;
+        match load_session(&mut next).unwrap() {
+            Some((docs, _, _)) => docs
+                .into_iter()
+                .map(|d| {
+                    let dirty = d.dirty();
+                    (d.path, d.text, dirty)
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    fn block_session_writes() -> PathBuf {
+        let tmp = session_path().with_extension(format!("tmp{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        tmp
+    }
+
+    fn recovered() -> Vec<String> {
+        let mut all: Vec<String> = match std::fs::read_dir(recovered_dir()) {
+            Ok(dir) => dir.map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect(),
+            Err(_) => Vec::new(),
+        };
+        all.sort();
+        all
+    }
+
+    fn snapshot(app: &Stillpad) -> Vec<(Option<PathBuf>, String, bool, bool, &'static str)> {
+        app.docs.iter().map(|d| (d.path.clone(), d.text.clone(), d.dirty(), d.crlf, d.encoding.key())).collect()
+    }
+
+    #[test]
+    fn closing_stays_open_and_says_so_when_the_tabs_cannot_be_kept() {
+        sandbox("close-fails");
+        let ctx = egui::Context::default();
+        let mut app = app(Vec::new(), true);
+        app.docs[0].text = "must not be lost".into();
+        let blocker = block_session_writes();
+        let commands = tick(&mut app, &ctx, true, true);
+        assert!(commands.contains(&ViewportCommand::CancelClose), "the window closed without keeping its tabs");
+        assert!(!app.allow_close);
+        assert!(app.errors.iter().any(|e| e.contains("stayed open")));
+        assert!(app.incoming.lock().unwrap().is_some(), "files handed over must be accepted again");
+        std::fs::remove_dir(&blocker).unwrap();
+        let commands = tick(&mut app, &ctx, true, true);
+        assert!(!commands.contains(&ViewportCommand::CancelClose));
+        assert!(app.allow_close);
+        assert_eq!(kept(), vec![(None, "must not be lost".to_owned(), true)]);
+    }
+
+    #[test]
+    fn a_window_without_a_session_never_touches_the_kept_tabs() {
+        let dir = sandbox("alone-hands-off");
+        let mut main = Doc::new(1);
+        main.text = "the main window's unsaved text".into();
+        save_session(std::slice::from_ref(&main), 0).unwrap();
+        save_session(std::slice::from_ref(&main), 0).unwrap();
+        let session = std::fs::read(session_path()).unwrap();
+        let backup = std::fs::read(session_path().with_extension("bak")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app(Vec::new(), false);
+        app.docs[0].text = "typed in the second window".into();
+        app.touch();
+        tick(&mut app, &ctx, true, false);
+        tick(&mut app, &ctx, false, false);
+        app.save_session_now();
+        assert!(app.write_doc(0, dir.join("saved.txt"), SaveHow::Manual, false));
+        app.new_tab();
+        app.docs[1].text = "more".into();
+        assert!(tick(&mut app, &ctx, true, true).contains(&ViewportCommand::CancelClose));
+        eframe::App::on_exit(&mut app);
+        app.remove_tab(1);
+        app.remove_tab(0);
+        assert!(app.quit);
+        assert_eq!(std::fs::read(session_path()).unwrap(), session);
+        assert_eq!(std::fs::read(session_path().with_extension("bak")).unwrap(), backup);
+    }
+
+    #[test]
+    fn an_exit_without_a_close_request_still_keeps_the_tabs() {
+        sandbox("exit-unseen");
+        let mut first = app(Vec::new(), true);
+        first.docs[0].text = "typed just before the exit".into();
+        eframe::App::on_exit(&mut first);
+        assert_eq!(kept(), vec![(None, "typed just before the exit".to_owned(), true)]);
+
+        sandbox("exit-unseen-blocked");
+        let mut second = app(Vec::new(), true);
+        second.docs[0].text = "nowhere else to go".into();
+        block_session_writes();
+        eframe::App::on_exit(&mut second);
+        assert_eq!(recovered(), vec!["nowhere else to go"]);
+    }
+
+    #[test]
+    fn leaving_the_window_keeps_the_tabs_at_once() {
+        sandbox("focus-flush");
+        let ctx = egui::Context::default();
+        let mut app = app(Vec::new(), true);
+        tick(&mut app, &ctx, true, false);
+        app.docs[0].text = "typed a moment ago".into();
+        app.touch();
+        app.session_saved_at = app.now() + 3600.0;
+        tick(&mut app, &ctx, true, false);
+        assert_eq!(kept(), vec![(None, String::new(), false)], "kept before the timer was due");
+        tick(&mut app, &ctx, false, false);
+        assert_eq!(kept(), vec![(None, "typed a moment ago".to_owned(), true)]);
+    }
+
+    #[test]
+    fn typing_is_kept_on_the_timer_and_a_failure_is_said_once() {
+        sandbox("keep-timer");
+        let ctx = egui::Context::default();
+        let mut app = app(Vec::new(), true);
+        app.keep_session(&ctx);
+        app.docs[0].text = "one".into();
+        app.touch();
+        app.session_saved_at = app.now();
+        app.keep_session(&ctx);
+        assert_eq!(kept()[0].1, "", "kept before the delay had passed");
+        app.session_saved_at = app.now() - SESSION_DELAY;
+        app.keep_session(&ctx);
+        assert_eq!(kept()[0].1, "one");
+
+        let blocker = block_session_writes();
+        app.docs[0].text = "two".into();
+        app.touch();
+        app.session_saved_at = app.now() - SESSION_DELAY;
+        app.keep_session(&ctx);
+        assert_eq!(app.errors.iter().filter(|e| e.contains("Couldn't keep a copy")).count(), 1);
+        app.errors.clear();
+        for _ in 0..3 {
+            app.session_saved_at = app.now() - SESSION_DELAY;
+            app.keep_session(&ctx);
+        }
+        assert!(app.errors.is_empty(), "the same failure was said again");
+        assert!(app.session_changed, "a failed write must be tried again");
+        assert_eq!(kept()[0].1, "one", "the last good copy must survive a failed write");
+        std::fs::remove_dir(&blocker).unwrap();
+        app.session_saved_at = app.now() - SESSION_DELAY;
+        app.keep_session(&ctx);
+        assert_eq!(kept()[0].1, "two");
+        assert!(!app.session_changed);
+    }
+
+    #[test]
+    fn a_failed_write_of_the_kept_tabs_leaves_the_last_good_copy() {
+        sandbox("session-write-fails");
+        let text_in = |path: PathBuf| parse_session(&std::fs::read(path).unwrap()).unwrap().0.remove(0).text;
+        let mut a = Doc::new(1);
+        a.text = "first".into();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        let blocker = block_session_writes();
+        a.text = "second".into();
+        assert!(save_session(std::slice::from_ref(&a), 0).is_err());
+        assert_eq!(text_in(session_path()).as_deref(), Some("first"), "the kept tabs must stay under their own name");
+        assert_eq!(text_in(session_path().with_extension("bak")).as_deref(), Some("first"));
+        std::fs::remove_dir(&blocker).unwrap();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        assert_eq!(text_in(session_path()).as_deref(), Some("second"));
+        assert_eq!(text_in(session_path().with_extension("bak")).as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn saving_asks_before_writing_over_another_programs_change() {
+        let dir = sandbox("save-conflict");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let id = app.docs[0].id;
+        app.docs[0].text = "mine".into();
+        changed_elsewhere(&f, b"two");
+        assert!(!app.save(0, false, true));
+        assert_eq!(app.conflict, Some(id));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "two", "saved over a change of the same size");
+        assert_eq!(texts(&app), vec!["mine"]);
+        assert!(app.docs[0].dirty());
+        app.conflict = None;
+        assert!(app.write_doc(0, f.clone(), SaveHow::Manual, false));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mine");
+        app.docs[0].text = "mine again".into();
+        assert!(app.save(0, false, false), "asked again although nothing else changed the file");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mine again");
+    }
+
+    #[test]
+    fn new_users_start_on_windows_and_others_keep_their_theme() {
+        sandbox("first-theme");
+        assert!(Settings::load().scheme == Scheme::Windows, "a first start should use the Windows theme");
+        std::fs::write(Settings::path(), "line_numbers=on\ntheme=dark\n").unwrap();
+        assert!(Settings::load().scheme == Scheme::Everforest, "0.2.0 and 0.3.0 users without a theme saved were seeing Everforest");
+        std::fs::write(Settings::path(), "scheme=nord\n").unwrap();
+        assert!(Settings::load().scheme == Scheme::Nord);
+        Settings::default().save().unwrap();
+        assert!(Settings::load().scheme == Scheme::Windows, "the first save must keep the Windows theme");
+    }
+
+    #[test]
+    fn a_file_deleted_while_in_the_background_is_kept_without_focus() {
+        let dir = sandbox("gone-in-background");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "only copy").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let ctx = egui::Context::default();
+        tick(&mut app, &ctx, false, false);
+        std::fs::remove_file(&f).unwrap();
+        app.gone_checked_at = f64::NEG_INFINITY;
+        app.session_saved_at = f64::NEG_INFINITY;
+        tick(&mut app, &ctx, false, false);
+        assert!(app.docs[0].dirty(), "the tab should count as unsaved once its file is gone");
+        assert_eq!(kept(), vec![(Some(f.clone()), "only copy".to_owned(), true)]);
+    }
+
+    #[test]
+    fn leftovers_from_a_sudden_stop_are_tidied_and_shown() {
+        let dir = sandbox("leftovers");
+        let data = dir.join("data");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let make = |name: &str, text: &str, aged: bool| {
+            let p = data.join(name);
+            std::fs::write(&p, text).unwrap();
+            if aged {
+                std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(old).unwrap();
+            }
+            p
+        };
+        let stale_session = make("session.tmp999", "half a session", true);
+        let interrupted = make("saving-999-0.tmp", "text from a save cut short", true);
+        let busy = make("saving-998-0.tmp", "a save happening right now", false);
+        let app = app(Vec::new(), true);
+        assert!(!stale_session.exists(), "an old half-written session should be removed");
+        assert!(!interrupted.exists(), "an old safety copy should move to Recovered");
+        assert!(busy.exists(), "a fresh safety copy may belong to a save in progress");
+        assert_eq!(recovered(), vec!["text from a save cut short".to_owned()]);
+        assert!(app.errors.iter().any(|e| e.contains("Recovered")));
+    }
+
+    #[test]
+    fn saving_on_close_remembers_to_close_after_the_question() {
+        let dir = sandbox("close-conflict");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        app.docs[0].text = "mine".into();
+        changed_elsewhere(&f, b"two");
+        assert!(!app.save(0, false, true));
+        assert!(app.conflict_close, "Overwrite after Close, Save should still close the tab");
+        app.conflict = None;
+        app.conflict_close = false;
+        app.settings.auto_save = true;
+        app.edited_at.insert(app.docs[0].id, f64::NEG_INFINITY);
+        app.auto_save(&egui::Context::default());
+        assert!(app.conflict.is_some());
+        assert!(!app.conflict_close, "auto save never closes a tab");
+    }
+
+    #[test]
+    fn a_failed_auto_save_says_it_stopped_and_keeps_the_text() {
+        let dir = sandbox("auto-save-fails");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "disk").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut perms = std::fs::metadata(&f).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&f, perms.clone()).unwrap();
+        app.settings.auto_save = true;
+        app.docs[0].text = "typed".into();
+        app.edited_at.insert(app.docs[0].id, f64::NEG_INFINITY);
+        app.auto_save(&egui::Context::default());
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&f, perms).unwrap();
+        assert!(app.errors.iter().any(|e| e.contains("auto save stopped")), "{:?}", app.errors);
+        assert!(app.auto_paused.contains(&app.docs[0].id));
+        assert_eq!(texts(&app), vec!["typed"]);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "disk");
+    }
+
+    #[test]
+    fn auto_save_writes_typed_tabs_only_and_stops_to_ask() {
+        let dir = sandbox("auto-save-flow");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "disk").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app(vec![f.clone()], true);
+        app.settings.auto_save = true;
+        let id = app.docs[0].id;
+        let disk = |f: &Path| std::fs::read_to_string(f).unwrap();
+
+        app.docs[0].text = "restored, not typed".into();
+        app.auto_save(&ctx);
+        assert_eq!(disk(&f), "disk", "a tab that was not typed in was written");
+
+        app.edited_at.insert(id, app.now());
+        app.auto_save(&ctx);
+        assert_eq!(disk(&f), "disk", "written before the delay had passed");
+
+        app.say("a message is showing".to_owned());
+        app.edited_at.insert(id, app.now() - AUTO_SAVE_DELAY);
+        app.auto_save(&ctx);
+        assert_eq!(disk(&f), "disk", "written behind a dialog");
+        app.errors.clear();
+
+        app.auto_save(&ctx);
+        assert_eq!(disk(&f), "restored, not typed");
+        assert!(!app.docs[0].dirty());
+        assert_eq!(kept(), vec![(Some(f.clone()), "restored, not typed".to_owned(), false)], "the kept tabs missed the save");
+
+        changed_elsewhere(&f, b"from another program");
+        app.docs[0].text = "mine".into();
+        app.edited_at.insert(id, app.now() - AUTO_SAVE_DELAY);
+        app.auto_save(&ctx);
+        assert_eq!(disk(&f), "from another program", "auto save wrote over another program's change");
+        assert_eq!(app.conflict, Some(id));
+        assert!(app.auto_paused.contains(&id));
+        app.conflict = None;
+        app.edited_at.insert(id, app.now() - AUTO_SAVE_DELAY);
+        app.auto_save(&ctx);
+        assert_eq!(disk(&f), "from another program", "a paused tab was written");
+
+        app.new_tab();
+        let untitled = app.docs[1].id;
+        app.docs[1].text = "no file yet".into();
+        app.edited_at.insert(untitled, app.now() - AUTO_SAVE_DELAY);
+        app.auto_save(&ctx);
+        assert!(app.pending.is_none() && app.docs[1].dirty());
+
+        app.settings.auto_save = false;
+        app.edited_at.insert(id, 0.0);
+        app.auto_save(&ctx);
+        assert!(app.edited_at.is_empty());
+    }
+
+    #[test]
+    fn coming_back_to_the_window_reloads_clean_tabs_and_never_unsaved_ones() {
+        let dir = sandbox("focus-reload");
+        let clean = dir.join("clean.txt");
+        let edited = dir.join("edited.txt");
+        std::fs::write(&clean, "clean v1").unwrap();
+        std::fs::write(&edited, "edited v1").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app(vec![clean.clone(), edited.clone()], true);
+        app.docs[1].text = "edited v1 plus my typing".into();
+        tick(&mut app, &ctx, true, false);
+        tick(&mut app, &ctx, false, false);
+        changed_elsewhere(&clean, b"clean v2");
+        changed_elsewhere(&edited, b"edited v2");
+        tick(&mut app, &ctx, true, false);
+        assert_eq!(texts(&app), vec!["clean v2", "edited v1 plus my typing"]);
+        assert!(!app.docs[0].dirty() && app.docs[1].dirty());
+        assert!(!app.save(1, false, false));
+        assert_eq!(std::fs::read_to_string(&edited).unwrap(), "edited v2");
+    }
+
+    #[test]
+    fn every_kind_of_tab_survives_two_restarts_unchanged() {
+        let dir = sandbox("two-restarts");
+        let utf16 = |s: &str| -> Vec<u8> { [0xFF, 0xFE].into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect() };
+        let wide = dir.join("wide.txt");
+        std::fs::write(&wide, utf16("Grüße\r\nzwei")).unwrap();
+        let clean = dir.join("clean.txt");
+        std::fs::write(&clean, "untouched\n").unwrap();
+        let deleted = dir.join("deleted.txt");
+        std::fs::write(&deleted, "only on screen now").unwrap();
+        let ctx = egui::Context::default();
+        let mut first = app(vec![wide.clone(), clean.clone(), deleted.clone()], true);
+        first.docs[0].text.push_str("\ndrei 😀");
+        first.new_tab();
+        first.docs[3].text = "untitled scribble".into();
+        first.new_tab();
+        first.active = 1;
+        std::fs::remove_file(&deleted).unwrap();
+        tick(&mut first, &ctx, true, true);
+        assert!(first.allow_close);
+        let before = snapshot(&first);
+        assert_eq!(before.iter().map(|t| t.2).collect::<Vec<_>>(), vec![true, false, true, true, false]);
+
+        let mut second = app(Vec::new(), true);
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(snapshot(&second), before);
+        assert_eq!(second.active, 1);
+        tick(&mut second, &ctx, true, true);
+        assert!(second.allow_close);
+
+        let mut third = app(Vec::new(), true);
+        assert_eq!(snapshot(&third), before);
+        assert!(third.save(0, false, false));
+        assert_eq!(std::fs::read(&wide).unwrap(), utf16("Grüße\r\nzwei\r\ndrei 😀"));
+    }
+
+    #[test]
+    fn a_file_changed_while_closed_still_asks_after_a_second_restart() {
+        let dir = sandbox("stale-twice");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "v1").unwrap();
+        let mut first = app(vec![f.clone()], true);
+        first.docs[0].text = "v1 plus mine".into();
+        first.keep_before_exit().unwrap();
+        changed_elsewhere(&f, b"v2");
+        let mut second = app(Vec::new(), true);
+        second.keep_before_exit().unwrap();
+        let mut third = app(Vec::new(), true);
+        assert_eq!(texts(&third), vec!["v1 plus mine"]);
+        assert!(!third.save(0, false, false), "saved over v2 without asking");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v2");
+    }
+
+    #[test]
+    fn closing_the_last_tab_starts_fresh_next_time() {
+        sandbox("last-tab-clears");
+        let mut a = Doc::new(1);
+        a.text = "old one".into();
+        let mut b = Doc::new(2);
+        b.text = "old two".into();
+        save_session(&[a.clone_for_test(), b.clone_for_test()], 0).unwrap();
+        save_session(&[a, b], 0).unwrap();
+        let mut first = app(Vec::new(), true);
+        assert_eq!(texts(&first), vec!["old one", "old two"]);
+        first.remove_tab(0);
+        assert!(!first.quit);
+        assert!(session_path().exists(), "closing one of two tabs cleared the kept tabs");
+        first.remove_tab(0);
+        assert!(first.quit && first.allow_close);
+        let ctx = egui::Context::default();
+        tick(&mut first, &ctx, false, true);
+        eframe::App::on_exit(&mut first);
+        assert!(!session_path().exists() && !session_path().with_extension("bak").exists(), "closed tabs were kept after all");
+        let second = app(Vec::new(), true);
+        assert_eq!(texts(&second), vec![""]);
+        assert!(second.errors.is_empty());
+    }
+
+    #[test]
+    fn a_tab_stays_open_and_unsaved_when_its_save_before_closing_fails() {
+        let dir = sandbox("close-save-fails");
+        let folder = dir.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let f = folder.join("a.txt");
+        std::fs::write(&f, "old").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        app.new_tab();
+        app.docs[0].text = "new text".into();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(!app.save(0, false, true));
+        assert_eq!(texts(&app), vec!["new text", ""]);
+        assert!(app.docs[0].dirty());
+        assert!(app.errors.iter().any(|e| e.contains("Couldn't save")));
+        assert!(!std::fs::read_dir(dir.join("data")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("saving-")));
+        app.save_session_now();
+        assert_eq!(kept()[0], (Some(f), "new text".to_owned(), true));
+    }
+
+    #[test]
+    fn a_file_that_cannot_have_a_temporary_file_beside_it_still_saves_safely() {
+        let dir = sandbox("no-temp-beside");
+        let name = format!("{}.txt", "n".repeat(240));
+        let f = dir.join(&name);
+        std::fs::write(&f, "old").unwrap();
+        let beside = dir.join(format!(".{name}.stillpad-{}.tmp", std::process::id()));
+        assert!(std::fs::File::create(&beside).is_err(), "this folder took the temporary file, so the test shows nothing");
+        let mut doc = Doc::open(&f, 1).unwrap();
+        doc.text = "new".into();
+        assert!(doc.write(f.clone(), false).is_ok());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+        assert!(!doc.dirty() && !doc.changed_on_disk());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "something was left beside the file");
+        assert!(!std::fs::read_dir(dir.join("data")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("saving-")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_write_that_fails_part_way_leaves_the_text_in_a_safety_copy() {
+        let dir = sandbox("in-place-fails");
+        let a = dir.join("a.txt");
+        std::fs::write(&a, "old").unwrap();
+        std::fs::hard_link(&a, dir.join("b.txt")).unwrap();
+        let mut doc = Doc::open(&a, 1).unwrap();
+        doc.text = "new text".into();
+        let holder = std::fs::OpenOptions::new().read(true).write(true).open(&a).unwrap();
+        holder.lock().unwrap();
+        let Err(WriteError::Failed(message)) = doc.write(a.clone(), false) else {
+            panic!("the save should have failed");
+        };
+        holder.unlock().unwrap();
+        let copy = std::fs::read_dir(dir.join("data"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("saving-"))
+            .expect("a safety copy in the data folder");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "new text");
+        assert!(message.contains(&copy.display().to_string()), "{message}");
+        assert!(doc.dirty(), "still unsaved after a failed save");
+        assert!(doc.changed_on_disk(), "the half-written file should not be trusted");
+        assert!(doc.write(a.clone(), false).is_ok());
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "new text");
+        assert!(!copy.exists(), "the safety copy should go once the save has worked");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_temporary_file_that_cannot_be_written_leaves_the_file_alone() {
+        let dir = sandbox("temp-write-fails");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "old").unwrap();
+        let tmp = dir.join(format!(".a.txt.stillpad-{}.tmp", std::process::id()));
+        let holder = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&tmp).unwrap();
+        holder.lock().unwrap();
+        let result = write_file(&f, b"new");
+        drop(holder);
+        assert!(result.is_err(), "the temporary file could not be written, so the save should fail");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "old", "the file was touched although its temporary copy failed");
+        assert!(leftovers(&dir).is_empty(), "temporary files left: {:?}", leftovers(&dir));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_hidden_file_with_two_names_saves_in_place_and_stays_hidden() {
+        use std::io::Write;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let dir = sandbox("hidden-linked");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::OpenOptions::new().write(true).create_new(true).attributes(0x2).open(&a).unwrap().write_all(b"old").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        assert!(write_file(&a, b"new").is_ok());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "new", "the other name kept the old text");
+        assert!(std::fs::metadata(&a).unwrap().file_attributes() & 0x2 != 0, "lost the hidden attribute");
+        assert!(leftovers(&dir).is_empty());
+        let long = dir.join(format!("{}.txt", "h".repeat(240)));
+        std::fs::OpenOptions::new().write(true).create_new(true).attributes(0x2).open(&long).unwrap().write_all(b"old").unwrap();
+        assert!(write_file(&long, b"new").is_ok());
+        assert_eq!(std::fs::read_to_string(&long).unwrap(), "new");
+        assert!(std::fs::metadata(&long).unwrap().file_attributes() & 0x2 != 0, "lost the hidden attribute");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_name_that_is_not_unicode_is_kept_exactly() {
+        use std::os::windows::ffi::OsStringExt;
+        let dir = sandbox("odd-name");
+        let f = dir.join(std::ffi::OsString::from_wide(&[0x6F, 0x64, 0x64, 0xD800, 0x2E, 0x74, 0x78, 0x74]));
+        std::fs::write(&f, "on disk").unwrap();
+        assert!(f.to_str().is_none());
+        assert_eq!(path_from_bytes(&path_to_bytes(&f)), f);
+        assert_eq!(read_handover(&handover_message("t", std::slice::from_ref(&f)), "t").unwrap(), vec![f.clone()]);
+        let mut edited = Doc::open(&f, 1).unwrap();
+        edited.text = "on disk, edited".into();
+        save_session(&[edited], 0).unwrap();
+        assert_eq!(kept(), vec![(Some(f.clone()), "on disk, edited".to_owned(), true)]);
+        save_session(&[Doc::open(&f, 1).unwrap()], 0).unwrap();
+        assert_eq!(kept(), vec![(Some(f.clone()), "on disk".to_owned(), false)]);
+        let mut doc = Doc::open(&f, 1).unwrap();
+        doc.text = "saved".into();
+        assert!(doc.write(f.clone(), false).is_ok());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "saved");
+    }
+
+    #[test]
+    fn only_one_window_owns_the_tabs_and_later_launches_hand_over() {
+        let dir = sandbox("one-window");
+        let Instance::Primary(lock, Some((listener, token))) = claim_instance(&[]) else {
+            panic!("the first launch should own the tabs and listen");
+        };
+        let incoming: Incoming = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        listen(listener, token, incoming.clone(), egui::Context::default());
+        let f = dir.join("later.txt");
+        assert!(matches!(claim_instance(std::slice::from_ref(&f)), Instance::Forwarded));
+        assert_eq!(incoming.lock().unwrap().as_ref().unwrap().clone(), vec![vec![f]]);
+        drop(lock);
+        assert!(matches!(claim_instance(&[]), Instance::Primary(..)), "a new launch should take over once the first has gone");
+    }
+
+    #[test]
+    fn a_silent_connection_does_not_hold_up_a_hand_over() {
+        let dir = sandbox("stalled-sender");
+        let data = dir.join("data");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(data.join("instance"), format!("{port} tok\n")).unwrap();
+        let incoming: Incoming = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        listen(listener, "tok".into(), incoming.clone(), egui::Context::default());
+        let silent: Vec<_> = (0..4).map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+        let started = std::time::Instant::now();
+        assert!(forward(&data, &[dir.join("a.txt")]));
+        assert!(started.elapsed() < HANDOVER_TIME, "the hand-over waited for the silent connections");
+        drop(silent);
+    }
+
+    #[test]
+    fn a_file_handed_over_opens_and_brings_the_window_up() {
+        let dir = sandbox("handover-opens");
+        let f = dir.join("later.txt");
+        std::fs::write(&f, "from the second launch").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app(Vec::new(), true);
+        app.incoming.lock().unwrap().as_mut().unwrap().push(vec![f.clone()]);
+        let commands = tick(&mut app, &ctx, false, false);
+        assert_eq!(texts(&app), vec!["from the second launch"]);
+        assert!(commands.contains(&ViewportCommand::Minimized(false)) && commands.contains(&ViewportCommand::Focus));
+        assert_eq!(kept(), vec![(Some(f), "from the second launch".to_owned(), false)]);
+    }
+
+    #[test]
+    fn a_file_handed_over_at_the_last_moment_is_kept_with_the_tabs() {
+        let dir = sandbox("handover-at-close");
+        let f = dir.join("late.txt");
+        std::fs::write(&f, "arrived while closing").unwrap();
+        let mut app = app(Vec::new(), true);
+        app.docs[0].text = "unsaved".into();
+        app.incoming.lock().unwrap().as_mut().unwrap().push(vec![f.clone()]);
+        app.keep_before_exit().unwrap();
+        assert!(app.incoming.lock().unwrap().is_none(), "later launches must hear busy from now on");
+        assert_eq!(kept(), vec![(None, "unsaved".to_owned(), true), (Some(f), "arrived while closing".to_owned(), false)]);
+    }
+
+    #[test]
+    fn a_window_that_could_not_read_the_kept_tabs_never_replaces_them() {
+        sandbox("session-in-the-way");
+        std::fs::create_dir(session_path()).unwrap();
+        std::fs::write(session_path().join("marker"), "still here").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app(Vec::new(), true);
+        assert!(!app.use_session);
+        assert!(app.errors.iter().any(|e| e.contains("won't keep your tabs")));
+        app.errors.clear();
+        app.docs[0].text = "typed anyway".into();
+        app.touch();
+        tick(&mut app, &ctx, true, false);
+        tick(&mut app, &ctx, false, false);
+        assert!(tick(&mut app, &ctx, true, true).contains(&ViewportCommand::CancelClose), "it closed with text it could not keep");
+        eframe::App::on_exit(&mut app);
+        assert_eq!(std::fs::read_to_string(session_path().join("marker")).unwrap(), "still here");
+        assert_eq!(recovered(), vec!["typed anyway"]);
+    }
+
+    #[test]
+    fn crash_copies_follow_the_unsaved_tabs_one_file_each() {
+        let dir = sandbox("crash-copies");
+        let mut app = app(Vec::new(), false);
+        app.docs[0].text = "first untitled".into();
+        app.new_tab();
+        app.docs[1].text = "second untitled".into();
+        app.keep_session(&egui::Context::default());
+        assert_eq!(recovered(), vec!["first untitled", "second untitled"], "the timer kept no crash copies");
+        assert!(!app.session_changed);
+        assert!(app.write_doc(0, dir.join("first.txt"), SaveHow::Manual, false));
+        app.flush_session();
+        assert_eq!(recovered(), vec!["second untitled"]);
+        app.docs[1].text.push_str(", longer now");
+        app.touch();
+        app.flush_session();
+        assert_eq!(recovered(), vec!["second untitled, longer now"]);
+    }
+
+    #[test]
+    fn marks_alone_round_trip_and_broken_unicode_is_refused() {
+        let dir = sandbox("encoding-edges");
+        round_trip(&dir, "bom-only", &[0xEF, 0xBB, 0xBF], Encoding::Utf8Bom);
+        round_trip(&dir, "utf16le-mark-only", &[0xFF, 0xFE], Encoding::Utf16Le);
+        round_trip(&dir, "utf16be-mark-only", &[0xFE, 0xFF], Encoding::Utf16Be);
+        let refused = |name: &str, bytes: &[u8]| {
+            let f = dir.join(name);
+            std::fs::write(&f, bytes).unwrap();
+            assert!(Doc::open(&f, 1).is_err(), "{name} was opened");
+        };
+        refused("bom-then-not-utf8.txt", &[0xEF, 0xBB, 0xBF, 0xE9, 0x41]);
+        refused("utf16-lone-surrogate.txt", &[0xFF, 0xFE, 0x00, 0xD8, 0x41, 0x00]);
+        refused("utf16-no-mark.txt", &[0x41, 0x00, 0x42, 0x00]);
+        refused("nul-in-the-middle.txt", b"abc\0def");
+    }
+
+    #[test]
+    #[should_panic(expected = "sandbox")]
+    fn a_test_without_a_sandbox_cannot_reach_the_data_folder() {
+        DATA.with(|d| *d.borrow_mut() = None);
+        let _ = data_dir();
+    }
+
+    #[test]
+    fn closing_the_last_tab_of_a_window_without_a_session_leaves_no_crash_copy() {
+        sandbox("alone-last-tab");
+        let mut app = app(Vec::new(), false);
+        app.docs[0].text = "typed, then thrown away".into();
+        app.touch();
+        app.flush_session();
+        assert_eq!(recovered(), vec!["typed, then thrown away"]);
+        app.remove_tab(0);
+        assert!(app.quit);
+        let ctx = egui::Context::default();
+        tick(&mut app, &ctx, true, true);
+        eframe::App::on_exit(&mut app);
+        assert!(recovered().is_empty(), "text the user threw away was left in Recovered");
+    }
+
+    #[test]
+    fn a_deleted_file_dated_before_1970_is_still_noticed() {
+        let dir = sandbox("old-date-gone");
+        let f = dir.join("old.txt");
+        std::fs::write(&f, "old but precious").unwrap();
+        let long_ago = std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400 * 365);
+        std::fs::OpenOptions::new().write(true).open(&f).unwrap().set_modified(long_ago).unwrap();
+        let mut doc = Doc::open(&f, 1).unwrap();
+        std::fs::remove_file(&f).unwrap();
+        doc.check_gone();
+        assert!(doc.dirty(), "the only copy is on screen but the tab counts as saved");
+    }
+
+    #[test]
+    fn a_changed_file_dated_before_1970_is_still_noticed() {
+        let dir = sandbox("old-date-changed");
+        let f = dir.join("old.txt");
+        std::fs::write(&f, "old").unwrap();
+        let long_ago = std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400 * 365);
+        std::fs::OpenOptions::new().write(true).open(&f).unwrap().set_modified(long_ago).unwrap();
+        let mut doc = Doc::open(&f, 1).unwrap();
+        doc.text = "mine".into();
+        std::fs::write(&f, "theirs, newer").unwrap();
+        assert!(doc.changed_on_disk(), "saving would write over the other program's change without asking");
+    }
+
+    #[test]
+    fn a_restored_unsaved_tab_notices_a_change_of_line_endings() {
+        let dir = sandbox("restored-eol");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "a\r\nb").unwrap();
+        let mut doc = Doc::open(&f, 1).unwrap();
+        doc.text.push_str("\nc");
+        save_session(&[doc], 0).unwrap();
+        let mut next = 0;
+        let (mut docs, _, _) = load_session(&mut next).unwrap().unwrap();
+        changed_elsewhere(&f, b"a\nb");
+        assert!(docs[0].changed_on_disk(), "the other program's line endings would be undone without asking");
+    }
+
+    #[test]
+    fn falling_back_to_the_older_copy_of_the_tabs_is_said() {
+        sandbox("fallback-said");
+        let mut a = Doc::new(1);
+        a.text = "older".into();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        a.text = "newest".into();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        std::fs::write(session_path(), "rubbish").unwrap();
+        let app = app(Vec::new(), true);
+        assert_eq!(texts(&app), vec!["older"]);
+        assert!(app.errors.iter().any(|e| e.contains("unreadable")), "older tabs came back with no word about it: {:?}", app.errors);
+    }
+
+    #[test]
+    fn every_unreadable_copy_of_the_tabs_is_kept() {
+        sandbox("unreadable-twice");
+        let mut next = 0;
+        std::fs::write(session_path(), "first damaged copy").unwrap();
+        assert!(load_session(&mut next).is_err());
+        std::fs::write(session_path(), "second damaged copy").unwrap();
+        assert!(load_session(&mut next).is_err());
+        let all: Vec<String> = std::fs::read_dir(data_dir()).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+        assert!(all.contains(&"second damaged copy".to_owned()), "{all:?}");
+        assert!(all.contains(&"first damaged copy".to_owned()), "the first unreadable copy was replaced: {all:?}");
+    }
+
+    #[test]
+    fn a_0_3_0_tab_keeps_its_files_byte_order_mark() {
+        let dir = sandbox("old-encoding-bom");
+        let f = dir.join("bom.txt");
+        std::fs::write(&f, [&[0xEF, 0xBB, 0xBF][..], b"hello\r\n"].concat()).unwrap();
+        let field = |n: &str, v: &str| format!("{n} {}\n{v}\n", v.len());
+        let old = format!(
+            "stillpad-session 1\n{}{}{}{}{}",
+            field("active", "0"),
+            field("tab", ""),
+            field("path", &f.to_string_lossy()),
+            field("crlf", "1"),
+            field("text", "hello\nmore")
+        );
+        std::fs::write(session_path(), old).unwrap();
+        let mut next = 0;
+        let (mut docs, _, _) = load_session(&mut next).unwrap().unwrap();
+        assert!(docs[0].write(f.clone(), false).is_ok());
+        assert_eq!(std::fs::read(&f).unwrap(), [&[0xEF, 0xBB, 0xBF][..], b"hello\r\nmore"].concat());
+    }
+
+    #[test]
+    fn a_0_3_0_tab_on_an_ansi_file_asks_before_becoming_utf8() {
+        let dir = sandbox("old-encoding-ansi");
+        let f = dir.join("ansi.txt");
+        std::fs::write(&f, b"caf\xE9").unwrap();
+        let field = |n: &str, v: &str| format!("{n} {}\n{v}\n", v.len());
+        let old = format!(
+            "stillpad-session 1\n{}{}{}{}{}",
+            field("active", "0"),
+            field("tab", ""),
+            field("path", &f.to_string_lossy()),
+            field("crlf", "1"),
+            field("text", "caf\u{FFFD} more")
+        );
+        std::fs::write(session_path(), old).unwrap();
+        let mut next = 0;
+        let (mut docs, _, _) = load_session(&mut next).unwrap().unwrap();
+        assert!(matches!(docs[0].write(f.clone(), false), Err(WriteError::NeedsUtf8)), "the file was rewritten as UTF-8 without asking");
+        assert_eq!(std::fs::read(&f).unwrap(), b"caf\xE9");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_held_by_another_program_does_not_stop_the_tabs_being_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        sandbox("backup-held");
+        let mut a = Doc::new(1);
+        a.text = "first".into();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(session_path().with_extension("bak")).unwrap();
+        a.text = "second".into();
+        let result = save_session(std::slice::from_ref(&a), 0);
+        drop(held);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(kept()[0].1, "second");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_gets_the_usual_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = sandbox("unix-new-file");
+        let usual = dir.join("made-the-usual-way.txt");
+        std::fs::write(&usual, "x").unwrap();
+        let f = dir.join("new.txt");
+        assert!(write_file(&f, b"fresh").is_ok());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&f), mode(&usual), "a new file should be readable by whoever can read any other new file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_a_files_permissions_and_private_files_stay_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = sandbox("unix-modes");
+        let f = dir.join("shared.txt");
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(write_file(&f, b"new").is_ok());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&f), 0o640);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+        let mut a = Doc::new(1);
+        a.text = "unsaved and private".into();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        assert_eq!(mode(&session_path()) & 0o077, 0, "other users can read the kept tabs");
+        assert_eq!(mode(&session_path().with_extension("bak")) & 0o077, 0, "other users can read the backup of the kept tabs");
+        recover(std::slice::from_ref(&a)).unwrap();
+        let copy = std::fs::read_dir(recovered_dir()).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(mode(&copy) & 0o077, 0, "other users can read the crash copy");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_name_that_is_not_utf8_is_kept_exactly() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = sandbox("odd-name-unix");
+        let f = dir.join(std::ffi::OsStr::from_bytes(b"odd\xFF\nname.txt"));
+        std::fs::write(&f, "on disk").unwrap();
+        assert!(f.to_str().is_none());
+        assert_eq!(path_from_bytes(&path_to_bytes(&f)), f);
+        assert_eq!(read_handover(&handover_message("t", std::slice::from_ref(&f)), "t").unwrap(), vec![f.clone()]);
+        let mut edited = Doc::open(&f, 1).unwrap();
+        edited.text = "on disk, edited".into();
+        save_session(&[edited], 0).unwrap();
+        assert_eq!(kept(), vec![(Some(f.clone()), "on disk, edited".to_owned(), true)]);
+        let mut doc = Doc::open(&f, 1).unwrap();
+        doc.text = "saved".into();
+        assert!(doc.write(f.clone(), false).is_ok());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "saved");
+    }
+
+    struct Screen {
+        ctx: egui::Context,
+        time: f64,
+    }
+
+    fn command() -> Modifiers {
+        if cfg!(target_os = "macos") { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::CTRL | Modifiers::COMMAND }
+    }
+
+    impl Screen {
+        fn new(app: &mut Stillpad) -> Self {
+            app.settings.update_asked = true;
+            let mut screen = Self { ctx: egui::Context::default(), time: 0.0 };
+            screen.show(app, Vec::new(), Modifiers::NONE);
+            screen.show(app, Vec::new(), Modifiers::NONE);
+            screen
+        }
+
+        fn show(&mut self, app: &mut Stillpad, events: Vec<egui::Event>, modifiers: Modifiers) {
+            self.time += 0.1;
+            let mut raw = window_state(true, false);
+            raw.time = Some(self.time);
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0)));
+            raw.events = std::iter::once(egui::Event::ModifiersChanged(modifiers)).chain(events).collect();
+            let mut frame = eframe::Frame::_new_kittest();
+            self.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame)).drop_without_applying_deltas();
+        }
+
+        fn settle(&mut self, app: &mut Stillpad) {
+            for _ in 0..6 {
+                self.show(app, Vec::new(), Modifiers::NONE);
+            }
+        }
+
+        fn click(&mut self, app: &mut Stillpad, x: f32, y: f32) {
+            let pos = egui::pos2(x, y);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            self.show(app, vec![egui::Event::PointerMoved(pos)], Modifiers::NONE);
+            self.show(app, vec![button(true)], Modifiers::NONE);
+            self.show(app, vec![button(false)], Modifiers::NONE);
+            self.show(app, Vec::new(), Modifiers::NONE);
+        }
+
+        fn press(&mut self, app: &mut Stillpad, modifiers: Modifiers, key: Key) {
+            let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            self.show(app, vec![event(true)], modifiers);
+            self.show(app, vec![event(false)], modifiers);
+            self.show(app, Vec::new(), Modifiers::NONE);
+        }
+
+        fn pick(&mut self, app: &mut Stillpad, want: &str) -> bool {
+            for y in (40..240).step_by(4) {
+                let tabs = app.docs.len();
+                let active = app.active;
+                let was_unsaved = app.docs[active].dirty();
+                self.click(app, 500.0, 300.0);
+                self.click(app, 20.0, 20.0);
+                self.click(app, 60.0, y as f32);
+                let got = if app.docs.len() > tabs {
+                    "new"
+                } else if matches!(app.pending, Some(FileAction::Open)) {
+                    "open"
+                } else if matches!(app.pending, Some(FileAction::SaveAs { close_after: false, .. })) {
+                    "save as"
+                } else if was_unsaved && !app.docs[active].dirty() {
+                    "save"
+                } else {
+                    ""
+                };
+                if got == want {
+                    return true;
+                }
+                if got == "new" {
+                    app.remove_tab(tabs);
+                    app.active = active;
+                }
+                app.pending = None;
+            }
+            false
+        }
+
+        fn focus(&self) -> Option<egui::Id> {
+            self.ctx.memory(|m| m.focused())
+        }
+    }
+
+    fn editor_of(app: &Stillpad) -> Option<egui::Id> {
+        Some(egui::Id::unique(("editor", app.docs[app.active].id)))
+    }
+
+    #[test]
+    fn the_stones_menu_runs_new_open_save_and_save_as() {
+        let dir = sandbox("menu-items");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "on disk").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        let id = app.docs[0].id;
+
+        assert!(screen.pick(&mut app, "new"), "New tab was not found in the menu");
+        assert_eq!(texts(&app), vec!["on disk", ""]);
+        assert_eq!(app.active, 1);
+        app.remove_tab(1);
+
+        assert!(screen.pick(&mut app, "open"), "Open was not found in the menu");
+        assert_eq!(app.docs.len(), 1, "Open was reached through another item");
+        app.pending = None;
+
+        app.docs[0].text = "typed, then saved from the menu".into();
+        assert!(screen.pick(&mut app, "save"), "Save was not found in the menu");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "typed, then saved from the menu");
+        assert!(app.pending.is_none() && app.docs.len() == 1);
+        assert_eq!(kept(), vec![(Some(f.clone()), "typed, then saved from the menu".to_owned(), false)]);
+
+        app.docs[0].text = "typed again".into();
+        assert!(screen.pick(&mut app, "save as"), "Save as was not found in the menu");
+        assert!(matches!(app.pending, Some(FileAction::SaveAs { id: asked, close_after: false }) if asked == id));
+        assert_eq!(texts(&app), vec!["typed again"]);
+    }
+
+    #[test]
+    fn the_menus_save_asks_for_a_name_when_the_tab_has_none() {
+        sandbox("menu-save-untitled");
+        let mut app = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut app);
+        let id = app.docs[0].id;
+        app.docs[0].text = "no file yet".into();
+        app.touch();
+        app.session_saved_at = app.now() + 3600.0;
+        assert!(screen.pick(&mut app, "save as"));
+        assert!(matches!(app.pending, Some(FileAction::SaveAs { id: asked, close_after: false }) if asked == id));
+        assert_eq!(kept(), vec![(None, "no file yet".to_owned(), true)], "the tabs were not kept before the Save box");
+    }
+
+    #[test]
+    fn every_shortcut_in_the_readme_does_its_job() {
+        let dir = sandbox("shortcuts");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "on disk").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        let shift = command() | Modifiers::SHIFT;
+
+        screen.press(&mut app, command(), Key::N);
+        screen.press(&mut app, command(), Key::T);
+        assert_eq!(texts(&app), vec!["on disk", "", ""]);
+        assert_eq!(app.active, 2);
+        screen.press(&mut app, command(), Key::Tab);
+        assert_eq!(app.active, 0);
+        screen.press(&mut app, shift, Key::Tab);
+        assert_eq!(app.active, 2);
+        screen.press(&mut app, command(), Key::W);
+        screen.press(&mut app, command(), Key::W);
+        assert_eq!(texts(&app), vec!["on disk"]);
+
+        app.docs[0].text = "edited".into();
+        screen.press(&mut app, shift, Key::S);
+        assert!(matches!(app.pending, Some(FileAction::SaveAs { close_after: false, .. })), "Ctrl+Shift+S should ask for a name");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "on disk", "Ctrl+Shift+S saved over the file like Ctrl+S");
+        app.pending = None;
+        screen.press(&mut app, command(), Key::S);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "edited");
+        assert!(app.pending.is_none());
+        screen.press(&mut app, command(), Key::O);
+        assert!(matches!(app.pending, Some(FileAction::Open)));
+        app.pending = None;
+
+        screen.press(&mut app, command(), Key::Plus);
+        screen.press(&mut app, command(), Key::Equals);
+        assert_eq!(app.settings.font_size, EDITOR_FONT_SIZE + 2);
+        screen.press(&mut app, command(), Key::Minus);
+        assert_eq!(app.settings.font_size, EDITOR_FONT_SIZE + 1);
+        assert_eq!(Settings::load().font_size, EDITOR_FONT_SIZE + 1, "the new size was not saved");
+        screen.press(&mut app, command(), Key::Num0);
+        assert_eq!(app.settings.font_size, EDITOR_FONT_SIZE);
+
+        app.docs[0].text = "edited again".into();
+        screen.press(&mut app, command(), Key::W);
+        assert_eq!(app.asking, Some(app.docs[0].id), "closing an unsaved tab should ask first");
+        screen.press(&mut app, command(), Key::N);
+        screen.press(&mut app, command(), Key::S);
+        assert_eq!(app.docs.len(), 1, "a shortcut worked behind a question");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "edited");
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        assert!(app.asking.is_none());
+        assert_eq!(texts(&app), vec!["edited again"]);
+    }
+
+    #[test]
+    fn typing_is_kept_before_an_open_or_save_box_shows() {
+        sandbox("flush-before-box");
+        let mut app = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut app);
+        app.docs[0].text = "typed a moment ago".into();
+        app.touch();
+        app.session_saved_at = app.now() + 3600.0;
+        screen.show(&mut app, Vec::new(), Modifiers::NONE);
+        assert_eq!(kept(), vec![(None, String::new(), false)], "kept before the timer was due");
+        screen.press(&mut app, command(), Key::O);
+        assert!(matches!(app.pending, Some(FileAction::Open)));
+        assert_eq!(kept(), vec![(None, "typed a moment ago".to_owned(), true)], "the tabs were not kept before the Open box");
+    }
+
+    #[test]
+    fn enter_and_escape_answer_a_question_without_typing_into_the_text() {
+        let dir = sandbox("keys-in-dialogs");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        assert_eq!(screen.focus(), editor_of(&app), "the text should have the keyboard at the start");
+        app.new_tab();
+        app.active = 0;
+        app.docs[0].text = "mine".into();
+
+        app.say("something to read".to_owned());
+        screen.settle(&mut app);
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        assert!(app.errors.is_empty(), "Enter should close a message");
+        app.say("something else to read".to_owned());
+        screen.settle(&mut app);
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        assert!(app.errors.is_empty(), "Escape should close a message");
+
+        screen.press(&mut app, command(), Key::W);
+        assert_eq!(app.asking, Some(app.docs[0].id));
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        assert!(app.asking.is_none());
+        assert_eq!(app.docs.len(), 2, "Escape should cancel the close");
+        assert_eq!(texts(&app), vec!["mine", ""], "a key that answered a message was typed into the text");
+
+        screen.press(&mut app, command(), Key::W);
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mine", "Enter should save exactly what was in the tab");
+        assert_eq!(texts(&app), vec![""], "Enter should save and close the tab");
+        assert_eq!(screen.focus(), editor_of(&app), "the keyboard should be back in the text");
+    }
+
+    #[test]
+    fn overwrite_after_close_and_save_writes_the_file_and_closes_the_tab() {
+        let dir = sandbox("close-conflict-overwrite");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        let id = app.docs[0].id;
+        app.new_tab();
+        app.docs[1].text = "another tab".into();
+        app.docs[0].text = "mine".into();
+        changed_elsewhere(&f, b"two");
+
+        app.request_close_tab(0);
+        screen.settle(&mut app);
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        assert_eq!(app.conflict, Some(id), "saving over another program's change should ask");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "two");
+        screen.settle(&mut app);
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        assert_eq!(app.conflict, Some(id), "Enter must not choose Overwrite");
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        assert!(app.conflict.is_none() && !app.conflict_close);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "two");
+        assert_eq!(texts(&app), vec!["mine", "another tab"], "Cancel should keep the tab and its text");
+
+        app.request_close_tab(0);
+        screen.settle(&mut app);
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        assert_eq!(app.conflict, Some(id));
+        for y in (250..450).step_by(6) {
+            if app.conflict.is_some() {
+                screen.click(&mut app, 518.0, y as f32);
+            }
+        }
+        assert!(app.conflict.is_none(), "the Overwrite button was not found");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mine");
+        assert_eq!(texts(&app), vec!["another tab"], "Overwrite after Close, Save should close the tab");
+        assert_eq!(kept(), vec![(None, "another tab".to_owned(), true)]);
+    }
+
+    #[test]
+    fn tidying_at_start_never_touches_the_kept_tabs_or_the_settings() {
+        sandbox("tidy-keeps");
+        let data = data_dir();
+        let mut a = Doc::new(1);
+        a.text = "older".into();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        a.text = "newest".into();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        std::fs::write(data.join("session.unreadable"), "a damaged copy").unwrap();
+        std::fs::write(data.join("instance"), "1 token\n").unwrap();
+        std::fs::write(data.join("instance.lock"), "").unwrap();
+        std::fs::write(Settings::path(), "scheme=nord\n").unwrap();
+        let names = ["session", "session.bak", "session.unreadable", "instance", "instance.lock", "settings"];
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        for name in names {
+            std::fs::OpenOptions::new().write(true).open(data.join(name)).unwrap().set_modified(long_ago).unwrap();
+        }
+        let before: Vec<Vec<u8>> = names.iter().map(|n| std::fs::read(data.join(n)).unwrap()).collect();
+        let app = app(Vec::new(), true);
+        assert_eq!(texts(&app), vec!["newest"]);
+        assert!(app.errors.is_empty(), "{:?}", app.errors);
+        let after: Vec<Vec<u8>> = names.iter().map(|n| std::fs::read(data.join(n)).unwrap_or_default()).collect();
+        assert_eq!(after, before, "tidying changed a file it should leave alone");
+        assert!(recovered().is_empty());
+    }
+
+    #[test]
+    fn a_window_without_a_session_leaves_the_main_windows_leftovers_alone() {
+        sandbox("tidy-alone");
+        let data = data_dir();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        for name in ["session.tmp999", "saving-999-0.tmp"] {
+            std::fs::write(data.join(name), "not this window's").unwrap();
+            std::fs::OpenOptions::new().write(true).open(data.join(name)).unwrap().set_modified(long_ago).unwrap();
+        }
+        let app = app(Vec::new(), false);
+        assert!(data.join("session.tmp999").exists() && data.join("saving-999-0.tmp").exists());
+        assert!(recovered().is_empty() && app.errors.is_empty());
+    }
+
+    #[test]
+    fn a_second_interrupted_save_does_not_replace_the_first() {
+        sandbox("tidy-twice");
+        let data = data_dir();
+        std::fs::create_dir_all(recovered_dir()).unwrap();
+        std::fs::write(recovered_dir().join("interrupted saving-999-0.txt"), "from an earlier stop").unwrap();
+        std::fs::write(data.join("saving-999-0.tmp"), [0xFF, 0xFE, 0x41, 0x00]).unwrap();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::OpenOptions::new().write(true).open(data.join("saving-999-0.tmp")).unwrap().set_modified(long_ago).unwrap();
+        app(Vec::new(), true);
+        let mut all: Vec<Vec<u8>> = std::fs::read_dir(recovered_dir()).unwrap().map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect();
+        all.sort();
+        assert_eq!(all, vec![b"from an earlier stop".to_vec(), vec![0xFF, 0xFE, 0x41, 0x00]]);
+        let moved = recovered_dir().join("interrupted saving-999-0 (2).txt");
+        assert_eq!(Doc::open(&moved, 1).unwrap().text, "A", "the moved copy should open as the text it holds");
+    }
+
+    #[test]
+    fn the_check_for_deleted_files_waits_its_turn() {
+        let dir = sandbox("gone-timer");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "only copy").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let ctx = egui::Context::default();
+        tick(&mut app, &ctx, false, false);
+        std::fs::remove_file(&f).unwrap();
+        tick(&mut app, &ctx, false, false);
+        assert!(!app.docs[0].gone, "every tab's file was looked up again before the wait was over");
+        app.gone_checked_at = app.now() - GONE_CHECK;
+        tick(&mut app, &ctx, false, false);
+        assert!(app.docs[0].gone);
+        app.allow_close = true;
+        app.docs[0].gone = false;
+        app.gone_checked_at = f64::NEG_INFINITY;
+        tick(&mut app, &ctx, false, false);
+        assert!(!app.docs[0].gone, "nothing should change once the close is agreed");
+    }
+
+    #[test]
+    fn the_check_after_a_save_catches_bytes_that_differ() {
+        let dir = sandbox("check-written");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "saved").unwrap();
+        assert!(check_written(&f, b"saved").is_ok());
+        assert!(check_written(&f, b"saved ").is_err(), "a file that differs from what was saved was accepted");
+        assert!(check_written(&f, b"").is_err());
+        std::fs::write(&f, "").unwrap();
+        assert!(check_written(&f, b"").is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_check_after_a_save_waits_for_a_program_holding_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = sandbox("check-written-held");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "saved").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        assert!(std::fs::read(&f).is_err(), "the file can still be read, so the test shows nothing");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(held);
+        });
+        assert!(check_written(&f, b"saved").is_ok(), "a short hold by another program was taken as a failed save");
+        release.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keeping_the_tabs_rides_out_a_short_hold_and_survives_a_long_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        sandbox("session-held");
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(session_path()).unwrap();
+        let mut a = Doc::new(1);
+        a.text = "first".into();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(held);
+        });
+        a.text = "second".into();
+        let result = save_session(std::slice::from_ref(&a), 0);
+        release.join().unwrap();
+        assert!(result.is_ok(), "a short hold stopped the tabs being kept: {result:?}");
+        assert_eq!(kept()[0].1, "second");
+
+        let held = hold();
+        a.text = "third".into();
+        assert!(save_session(std::slice::from_ref(&a), 0).is_err(), "the file was held the whole time, so this should fail");
+        drop(held);
+        assert_eq!(kept()[0].1, "second", "a failed write must leave the last good copy");
+        let stray: Vec<String> = std::fs::read_dir(data_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("session.tmp"))
+            .collect();
+        assert!(stray.is_empty(), "{stray:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_failed_save_keeps_its_own_safety_copy_until_that_file_saves() {
+        let dir = sandbox("two-copies");
+        let a = dir.join("a.txt");
+        std::fs::write(&a, "old").unwrap();
+        std::fs::hard_link(&a, dir.join("b.txt")).unwrap();
+        let x = dir.join("x.txt");
+        std::fs::write(&x, "x old").unwrap();
+        std::fs::hard_link(&x, dir.join("y.txt")).unwrap();
+        let copies = || {
+            let mut all: Vec<String> = std::fs::read_dir(dir.join("data"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("saving-"))
+                .map(|p| std::fs::read_to_string(p).unwrap())
+                .collect();
+            all.sort();
+            all
+        };
+        let mut doc = Doc::open(&a, 1).unwrap();
+        let holder = std::fs::OpenOptions::new().read(true).write(true).open(&a).unwrap();
+        holder.lock().unwrap();
+        doc.text = "first try".into();
+        let Err(WriteError::Failed(first)) = doc.write(a.clone(), false) else { panic!("the save should have failed") };
+        doc.text = "second try".into();
+        let Err(WriteError::Failed(second)) = doc.write(a.clone(), false) else { panic!("the save should have failed") };
+        holder.unlock().unwrap();
+        assert_ne!(first, second, "both messages name the same safety copy");
+        assert_eq!(copies(), vec!["first try", "second try"]);
+        assert!(write_file(&x, b"x new").is_ok());
+        assert_eq!(copies(), vec!["first try", "second try"], "a good save of another file removed these copies");
+        assert!(doc.write(a.clone(), false).is_ok());
+        assert!(copies().is_empty(), "{:?}", copies());
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "second try");
+    }
+
+    #[test]
+    fn an_unknown_theme_name_falls_back_without_touching_other_settings() {
+        sandbox("theme-unknown");
+        std::fs::write(Settings::path(), "scheme=from-a-newer-version\nfont_size=22\nauto_save=on\n").unwrap();
+        let s = Settings::load();
+        assert!(s.scheme == Scheme::Everforest);
+        assert!(s.font_size == 22 && s.auto_save);
+        std::fs::write(Settings::path(), "").unwrap();
+        assert!(Settings::load().scheme == Scheme::Everforest, "an empty settings file is still an existing user's");
+        for (scheme, key, _) in SCHEMES {
+            std::fs::write(Settings::path(), format!("scheme={key}\n")).unwrap();
+            assert!(Settings::load().scheme == scheme, "{key}");
+            Settings::load().save().unwrap();
+            assert!(Settings::load().scheme == scheme, "{key} did not survive a save");
+        }
+    }
+
+    #[test]
+    fn the_small_icon_is_averaged_without_dark_edges() {
+        let white = [255u8, 255, 255, 255];
+        let clear = [0u8, 0, 0, 0];
+        let half = shrink_icon(&[white, clear, white, clear].concat(), 2, 2, 1);
+        assert_eq!(half.resolution(), [1, 1]);
+        assert_eq!(half.pixels().to_vec(), vec![Color32::from_rgba_unmultiplied(255, 255, 255, 128)], "a clear pixel darkened its neighbour");
+
+        let solid: Vec<u8> = [10u8, 200, 30, 255].repeat(7 * 5);
+        for size in [1, 2, 3, 7, 26] {
+            let small = shrink_icon(&solid, 7, 5, size);
+            assert!(small.pixels().iter().all(|p| *p == Color32::from_rgb(10, 200, 30)), "a plain colour changed at size {size}");
+        }
+
+        let icon = app_icon();
+        let (w, h) = (icon.width as usize, icon.height as usize);
+        assert!(w >= 256 && h == w, "the bundled icon did not load");
+        let same = shrink_icon(&icon.rgba, w, h, w);
+        assert_eq!(same.pixels().to_vec(), egui::ColorImage::from_rgba_unmultiplied([w, h], &icon.rgba).pixels().to_vec(), "the same size should change nothing");
+        let mean = |alphas: &mut dyn Iterator<Item = u8>| {
+            let all: Vec<f64> = alphas.map(f64::from).collect();
+            all.iter().sum::<f64>() / all.len() as f64
+        };
+        let before = mean(&mut icon.rgba.chunks(4).map(|p| p[3]));
+        for size in [26, 33, 39, 52] {
+            let small = shrink_icon(&icon.rgba, w, h, size);
+            assert_eq!(small.resolution(), [size, size]);
+            let after = mean(&mut small.pixels().iter().map(|p| p.a()));
+            assert!((before - after).abs() < 1.5, "the icon got lighter or heavier at size {size}: {before} to {after}");
+        }
+        assert!(shrink_icon(&[], 0, 0, 26).pixels().iter().all(|p| *p == Color32::TRANSPARENT));
+    }
+
+    #[test]
+    fn the_keyboard_goes_back_to_the_text_after_saving_from_the_menu() {
+        let dir = sandbox("menu-focus");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "on disk").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        assert_eq!(screen.focus(), editor_of(&app), "the text should have the keyboard at the start");
+        app.docs[0].text = "typed".into();
+        assert!(screen.pick(&mut app, "save"));
+        screen.show(&mut app, Vec::new(), Modifiers::NONE);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "typed");
+        assert_eq!(screen.focus(), editor_of(&app), "after Save in the menu, typing goes nowhere until the text is clicked");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_copy_of_the_tabs_that_cannot_be_moved_is_still_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        sandbox("unreadable-held");
+        let mut a = Doc::new(1);
+        a.text = "older".into();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        a.text = "newest".into();
+        save_session(std::slice::from_ref(&a), 0).unwrap();
+        std::fs::write(session_path(), "damaged, with the newest text inside").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(session_path()).unwrap();
+        let mut note = None;
+        let mut next = 0;
+        let loaded = load_session_noting(&mut next, &mut note);
+        drop(held);
+        let (docs, _, _) = loaded.unwrap().unwrap();
+        assert_eq!(docs[0].text, "older");
+        let named = data_dir().join("session.unreadable");
+        assert!(note.unwrap().contains(&named.display().to_string()));
+        assert_eq!(
+            std::fs::read_to_string(&named).ok().as_deref(),
+            Some("damaged, with the newest text inside"),
+            "the message names a file that is not there"
+        );
+    }
+
+    #[test]
+    fn a_key_that_answers_a_question_is_never_typed_into_the_text() {
+        let dir = sandbox("enter-typed");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        app.new_tab();
+        app.active = 0;
+        app.docs[0].text = "mine".into();
+        screen.settle(&mut app);
+        app.request_close_tab(0);
+        screen.show(&mut app, Vec::new(), Modifiers::NONE);
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mine", "Enter was typed into the text and then saved");
+        assert_eq!(texts(&app), vec![""]);
+    }
+
+    #[test]
+    fn a_message_that_appears_while_typing_is_not_closed_by_the_next_key() {
+        sandbox("message-flash");
+        let mut app = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut app);
+        app.docs[0].text = "typing along".into();
+        screen.settle(&mut app);
+        app.say("Couldn't keep a copy of your open tabs".to_owned());
+        screen.show(&mut app, Vec::new(), Modifiers::NONE);
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        assert_eq!(app.errors.len(), 1, "the message was closed before anyone could read it");
+        assert_eq!(texts(&app), vec!["typing along"], "the key was typed into the text behind the message");
+        app.say("a second message".to_owned());
+        screen.settle(&mut app);
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        assert_eq!(app.errors, vec!["a second message".to_owned()], "Enter should close a message that has been up for a moment");
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        assert_eq!(app.errors.len(), 1, "one key press closed two messages");
+        screen.settle(&mut app);
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        assert!(app.errors.is_empty());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn escape_leaves_the_keyboard_on_the_text() {
+        let dir = sandbox("escape-keeps-focus");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        assert_eq!(screen.focus(), editor_of(&app));
+        screen.show(&mut app, vec![egui::Event::Text("!".into())], Modifiers::NONE);
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        screen.settle(&mut app);
+        assert_eq!(screen.focus(), editor_of(&app), "Escape took the keyboard away from the text");
+        screen.show(&mut app, vec![egui::Event::Text("?".into())], Modifiers::NONE);
+        let text = &texts(&app)[0];
+        assert!(text.contains("!?"), "the cursor moved or typing was lost: {text}");
+    }
+
+    #[test]
+    fn ctrl_h_k_and_u_never_delete_text() {
+        let dir = sandbox("hidden-keys");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one two").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        assert_eq!(screen.focus(), editor_of(&app));
+        for key in [Key::H, Key::K, Key::U] {
+            screen.press(&mut app, command(), key);
+            assert_eq!(texts(&app), vec!["one two"], "Ctrl+{key:?} deleted text");
+        }
     }
 }
