@@ -253,7 +253,7 @@ impl Stillpad {
             return;
         }
         match std::process::Command::new(&installer)
-            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1"])
             .spawn()
         {
             Ok(_) => {
