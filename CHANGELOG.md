@@ -2,6 +2,7 @@
 
 ## Next
 
+- A Theme setting under the stones: Match Windows (the default), Light or Dark.
 - Installing or upgrading with winget no longer opens Stillpad afterwards. Updating from the stones menu still reopens it with your tabs.
 
 ## 0.1.0 (2026-12-20)

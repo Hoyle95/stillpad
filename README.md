@@ -32,7 +32,7 @@ The installer can also make Stillpad your default for text files, or replace Not
 - Your tabs come back when you reopen it, unsaved text included
 - Asks before closing a tab with unsaved changes
 - Keeps each file's line endings
-- Light and dark, following Windows
+- Light and dark, following Windows or your choice
 - No title bar, menus or status bar: just your text
 
 ## Settings
@@ -41,6 +41,7 @@ Click the stones at the top left.
 
 - **Line numbers**: off by default
 - **Line wrap**: on by default
+- **Theme**: Match Windows (the default), Light or Dark
 - **Check for updates daily**: asked on first start; it only asks GitHub whether there's a newer version
 
 Settings and open files are both remembered between sessions.
