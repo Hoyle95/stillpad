@@ -2,6 +2,15 @@
 
 ## Next
 
+- A new logo: the same three stones, now shaded. The small stones at the top left, and the icons in the taskbar and Alt+Tab, are drawn smoothly at any display scaling.
+- New installs start with the Windows theme. If you already use Stillpad, your theme stays as it is.
+- New tab, Open, Save and Save as are now at the top of the stones menu, with their shortcuts beside them.
+- The installer shows the stones in both light and dark mode, instead of Inno Setup's own pictures.
+- Replace Notepad now also works on newer Windows 11, where Windows was sending Notepad to its own Store version first. If you already use it, run the installer once by hand to get this: updates never ask for admin.
+- The installer handles Windows account names with &, ^ or % in them, says when Notepad couldn't be replaced, and won't uninstall if that would leave Notepad unable to open.
+- A silent update that closes Stillpad opens it again afterwards.
+- Ctrl+H, Ctrl+K and Ctrl+U no longer delete text, and Escape no longer takes the cursor out of your text.
+- A key pressed just as a question appears no longer types into your text, and a message that appears while you type isn't closed by your next key press.
 - An Auto save setting under the stones: when it's on, a file saves itself a second after you stop typing. Off by default.
 - Unsaved tabs are now kept every couple of seconds, and straight away when you switch to another program, not only when you close the window. A crash or power cut no longer loses them. This also works while Stillpad is minimised.
 - Opening a file while Stillpad is already open adds a tab to that window, even when it's minimised, instead of opening a second window that could overwrite your tabs.
@@ -17,6 +26,14 @@
 - The open and save boxes now belong to the Stillpad window.
 - Long tab names end in a proper "…".
 - New files on Mac and Linux use their normal line endings. Saving there refuses read-only files, and the kept tabs are private to you.
+- Your tabs are still kept while an Open or Save box is showing, and while another program holds Stillpad's backup copy open.
+- A file deleted or moved while Stillpad is in the background is noticed within a few seconds, so its text is kept even if the PC then shuts down.
+- Files dated before 1970 are now watched for changes like any other.
+- If Stillpad can't read its kept tabs, it opens the copy from just before and tells you where the unreadable one is.
+- Tabs kept by 0.3.0 keep their file's encoding when you first save them.
+- Text from a save cut short by a crash is put in the Recovered folder, and Stillpad tells you on the next start.
+- If auto save can't save a file, the message says auto save has stopped for that file until you press Ctrl+S.
+- Choosing Overwrite after closing a tab with Save now closes the tab.
 
 ## 0.3.0 (2026-12-20)
 
