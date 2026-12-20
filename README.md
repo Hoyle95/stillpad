@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Stillpad with three tabs open" width="760">
+  <img src="assets/screenshot.png" alt="Stillpad in the Windows, Everforest and Solarized themes, dark and light" width="760">
 </p>
 
 <p align="center">
