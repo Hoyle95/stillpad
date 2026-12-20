@@ -56,7 +56,8 @@ Click the stones at the top left.
 - **Line numbers**: off by default
 - **Line wrap**: on by default
 - **Show whitespace**: off by default; marks spaces with dots and tabs with arrows
-- **Theme**: Match Windows (the default), Light or Dark
+- **Theme**: Everforest (the default), Windows, Solarized, Gruvbox, Catppuccin, Rosé Pine, Nord or Dracula
+- **Mode**: Match Windows (the default), Light or Dark. Nord and Dracula are dark only
 - **Text size**: 15 by default, from 8 to 40
 - **Tab size**: how wide a tab looks, 4 spaces by default, from 1 to 8
 - **Check for updates daily**: asked on first start; it only asks GitHub whether there's a newer version

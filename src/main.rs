@@ -63,11 +63,12 @@ fn main() -> eframe::Result {
         APP_NAME,
         options,
         Box::new(move |cc| {
-            setup_style(&cc.egui_ctx);
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             let app = Stillpad::new(files);
+            app.settings.scheme.make_current();
             setup_fonts(&cc.egui_ctx, app.settings.tab_size);
-            cc.egui_ctx.set_theme(app.settings.theme);
+            setup_style(&cc.egui_ctx);
+            cc.egui_ctx.set_theme(theme_preference(&app.settings));
             Ok(Box::new(app))
         }),
     )
@@ -82,29 +83,240 @@ struct Palette {
     text_dim: Color32,
     button_hover: Color32,
     accent: Color32,
+    selection: Color32,
+    outline: Color32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scheme {
+    Windows,
+    Solarized,
+    Gruvbox,
+    Catppuccin,
+    RosePine,
+    Everforest,
+    Nord,
+    Dracula,
+}
+
+const SCHEMES: [(Scheme, &str, &str); 8] = [
+    (Scheme::Windows, "windows", "Windows"),
+    (Scheme::Solarized, "solarized", "Solarized"),
+    (Scheme::Gruvbox, "gruvbox", "Gruvbox"),
+    (Scheme::Catppuccin, "catppuccin", "Catppuccin"),
+    (Scheme::RosePine, "rose-pine", "Rosé Pine"),
+    (Scheme::Everforest, "everforest", "Everforest"),
+    (Scheme::Nord, "nord", "Nord"),
+    (Scheme::Dracula, "dracula", "Dracula"),
+];
+
+static SCHEME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Scheme {
+    fn dark_only(self) -> bool {
+        matches!(self, Scheme::Nord | Scheme::Dracula)
+    }
+
+    fn key(self) -> &'static str {
+        SCHEMES.iter().find(|(s, _, _)| *s == self).map_or("everforest", |(_, k, _)| k)
+    }
+
+    fn from_key(key: &str) -> Self {
+        SCHEMES.iter().find(|(_, k, _)| *k == key).map_or(Scheme::Everforest, |(s, _, _)| *s)
+    }
+
+    fn current() -> Self {
+        SCHEMES[SCHEME.load(std::sync::atomic::Ordering::Relaxed)].0
+    }
+
+    fn make_current(self) {
+        let index = SCHEMES.iter().position(|(s, _, _)| *s == self).unwrap_or(0);
+        SCHEME.store(index, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+fn on_accent(accent: Color32) -> Color32 {
+    let light = 0.299 * accent.r() as f32 + 0.587 * accent.g() as f32 + 0.114 * accent.b() as f32;
+    if light > 150.0 { rgb(0x1A1A1A) } else { Color32::WHITE }
+}
+
+fn theme_preference(settings: &Settings) -> egui::ThemePreference {
+    if settings.scheme.dark_only() { egui::ThemePreference::Dark } else { settings.theme }
 }
 
 fn palette(theme: Theme) -> Palette {
-    match theme {
-        Theme::Light => Palette {
-            bar: Color32::from_rgb(0xEE, 0xEE, 0xEE),
-            editor: Color32::from_rgb(0xFB, 0xFB, 0xFB),
-            gutter: Color32::from_rgb(0xF3, 0xF3, 0xF3),
-            tab_hover: Color32::from_rgb(0xF5, 0xF5, 0xF5),
-            text: Color32::from_rgb(0x1A, 0x1A, 0x1A),
-            text_dim: Color32::from_rgb(0x5F, 0x5F, 0x5F),
-            button_hover: Color32::from_rgb(0xE0, 0xE0, 0xE0),
-            accent: Color32::from_rgb(0x2F, 0x6F, 0xD0),
+    match (Scheme::current(), theme) {
+        (Scheme::Windows, Theme::Light) => Palette {
+            bar: rgb(0xEEEEEE),
+            editor: rgb(0xFBFBFB),
+            gutter: rgb(0xF3F3F3),
+            tab_hover: rgb(0xF5F5F5),
+            text: rgb(0x1A1A1A),
+            text_dim: rgb(0x5F5F5F),
+            button_hover: rgb(0xE0E0E0),
+            accent: rgb(0x2F6FD0),
+            selection: rgb(0xB4D5FE),
+            outline: rgb(0xC8C8C8),
         },
-        Theme::Dark => Palette {
-            bar: Color32::from_rgb(0x20, 0x20, 0x20),
-            editor: Color32::from_rgb(0x2B, 0x2B, 0x2B),
-            gutter: Color32::from_rgb(0x26, 0x26, 0x26),
-            tab_hover: Color32::from_rgb(0x27, 0x27, 0x27),
-            text: Color32::from_rgb(0xF0, 0xF0, 0xF0),
-            text_dim: Color32::from_rgb(0xA8, 0xA8, 0xA8),
-            button_hover: Color32::from_rgb(0x33, 0x33, 0x33),
-            accent: Color32::from_rgb(0x5B, 0x8F, 0xE0),
+        (Scheme::Windows, Theme::Dark) => Palette {
+            bar: rgb(0x202020),
+            editor: rgb(0x2B2B2B),
+            gutter: rgb(0x262626),
+            tab_hover: rgb(0x272727),
+            text: rgb(0xF0F0F0),
+            text_dim: rgb(0xA8A8A8),
+            button_hover: rgb(0x333333),
+            accent: rgb(0x5B8FE0),
+            selection: rgb(0x264F78),
+            outline: rgb(0x3C3C3C),
+        },
+        (Scheme::Solarized, Theme::Light) => Palette {
+            bar: rgb(0xEEE8D5),
+            editor: rgb(0xFDF6E3),
+            gutter: rgb(0xF5EFDC),
+            tab_hover: rgb(0xF6F0DD),
+            text: rgb(0x586E75),
+            text_dim: rgb(0x93A1A1),
+            button_hover: rgb(0xE4DDC8),
+            accent: rgb(0x268BD2),
+            selection: rgb(0xE2DBC5),
+            outline: rgb(0xD9D2BD),
+        },
+        (Scheme::Solarized, Theme::Dark) => Palette {
+            bar: rgb(0x00212B),
+            editor: rgb(0x002B36),
+            gutter: rgb(0x00252F),
+            tab_hover: rgb(0x002630),
+            text: rgb(0x93A1A1),
+            text_dim: rgb(0x657B83),
+            button_hover: rgb(0x073642),
+            accent: rgb(0x268BD2),
+            selection: rgb(0x0B4050),
+            outline: rgb(0x0A3A46),
+        },
+        (Scheme::Gruvbox, Theme::Light) => Palette {
+            bar: rgb(0xEBDBB2),
+            editor: rgb(0xFBF1C7),
+            gutter: rgb(0xF2E5BC),
+            tab_hover: rgb(0xF3E7BE),
+            text: rgb(0x3C3836),
+            text_dim: rgb(0x7C6F64),
+            button_hover: rgb(0xD5C4A1),
+            accent: rgb(0x076678),
+            selection: rgb(0xD5C4A1),
+            outline: rgb(0xD5C4A1),
+        },
+        (Scheme::Gruvbox, Theme::Dark) => Palette {
+            bar: rgb(0x1D2021),
+            editor: rgb(0x282828),
+            gutter: rgb(0x232323),
+            tab_hover: rgb(0x242424),
+            text: rgb(0xEBDBB2),
+            text_dim: rgb(0xA89984),
+            button_hover: rgb(0x3C3836),
+            accent: rgb(0x83A598),
+            selection: rgb(0x504945),
+            outline: rgb(0x3C3836),
+        },
+        (Scheme::Catppuccin, Theme::Light) => Palette {
+            bar: rgb(0xE6E9EF),
+            editor: rgb(0xEFF1F5),
+            gutter: rgb(0xE9ECF1),
+            tab_hover: rgb(0xEAEDF2),
+            text: rgb(0x4C4F69),
+            text_dim: rgb(0x6C6F85),
+            button_hover: rgb(0xDCE0E8),
+            accent: rgb(0x1E66F5),
+            selection: rgb(0xCCD0DA),
+            outline: rgb(0xCCD0DA),
+        },
+        (Scheme::Catppuccin, Theme::Dark) => Palette {
+            bar: rgb(0x181825),
+            editor: rgb(0x1E1E2E),
+            gutter: rgb(0x1B1B29),
+            tab_hover: rgb(0x1B1B2A),
+            text: rgb(0xCDD6F4),
+            text_dim: rgb(0xA6ADC8),
+            button_hover: rgb(0x313244),
+            accent: rgb(0x89B4FA),
+            selection: rgb(0x45475A),
+            outline: rgb(0x313244),
+        },
+        (Scheme::RosePine, Theme::Light) => Palette {
+            bar: rgb(0xF2E9E1),
+            editor: rgb(0xFAF4ED),
+            gutter: rgb(0xF4EDE8),
+            tab_hover: rgb(0xF6EFE7),
+            text: rgb(0x575279),
+            text_dim: rgb(0x797593),
+            button_hover: rgb(0xDFDAD9),
+            accent: rgb(0x286983),
+            selection: rgb(0xDFDAD9),
+            outline: rgb(0xDFDAD9),
+        },
+        (Scheme::RosePine, Theme::Dark) => Palette {
+            bar: rgb(0x191724),
+            editor: rgb(0x1F1D2E),
+            gutter: rgb(0x1C1A29),
+            tab_hover: rgb(0x1C1A29),
+            text: rgb(0xE0DEF4),
+            text_dim: rgb(0x908CAA),
+            button_hover: rgb(0x26233A),
+            accent: rgb(0xC4A7E7),
+            selection: rgb(0x403D52),
+            outline: rgb(0x26233A),
+        },
+        (Scheme::Everforest, Theme::Light) => Palette {
+            bar: rgb(0xEFEBD4),
+            editor: rgb(0xFDF6E3),
+            gutter: rgb(0xF4F0D9),
+            tab_hover: rgb(0xF6F1DC),
+            text: rgb(0x5C6A72),
+            text_dim: rgb(0x939F91),
+            button_hover: rgb(0xE6E2CC),
+            accent: rgb(0x8DA101),
+            selection: rgb(0xE6E2CC),
+            outline: rgb(0xE0DCC7),
+        },
+        (Scheme::Everforest, Theme::Dark) => Palette {
+            bar: rgb(0x232A2E),
+            editor: rgb(0x2D353B),
+            gutter: rgb(0x293036),
+            tab_hover: rgb(0x283035),
+            text: rgb(0xD3C6AA),
+            text_dim: rgb(0x859289),
+            button_hover: rgb(0x343F44),
+            accent: rgb(0xA7C080),
+            selection: rgb(0x475258),
+            outline: rgb(0x3D484D),
+        },
+        (Scheme::Nord, _) => Palette {
+            bar: rgb(0x272C36),
+            editor: rgb(0x2E3440),
+            gutter: rgb(0x2A303B),
+            tab_hover: rgb(0x2A2F3A),
+            text: rgb(0xD8DEE9),
+            text_dim: rgb(0x7B88A1),
+            button_hover: rgb(0x3B4252),
+            accent: rgb(0x88C0D0),
+            selection: rgb(0x434C5E),
+            outline: rgb(0x3B4252),
+        },
+        (Scheme::Dracula, _) => Palette {
+            bar: rgb(0x21222C),
+            editor: rgb(0x282A36),
+            gutter: rgb(0x252631),
+            tab_hover: rgb(0x242530),
+            text: rgb(0xF8F8F2),
+            text_dim: rgb(0x7B86B8),
+            button_hover: rgb(0x343746),
+            accent: rgb(0xBD93F9),
+            selection: rgb(0x44475A),
+            outline: rgb(0x343746),
         },
     }
 }
@@ -134,10 +346,7 @@ fn setup_style(ctx: &egui::Context) {
             v.window_fill = p.editor;
             v.extreme_bg_color = p.editor;
             v.override_text_color = Some(p.text);
-            v.selection.bg_fill = match theme {
-                Theme::Light => Color32::from_rgb(0xB4, 0xD5, 0xFE),
-                Theme::Dark => Color32::from_rgb(0x26, 0x4F, 0x78),
-            };
+            v.selection.bg_fill = p.selection;
             v.selection.stroke = Stroke::new(1.0, p.text);
             v.text_cursor.stroke = Stroke::new(1.5, p.text);
             v.window_corner_radius = CornerRadius::same(8);
@@ -207,6 +416,7 @@ struct Stillpad {
     update_download: Arc<std::sync::Mutex<Option<Result<PathBuf, String>>>>,
     downloading: bool,
     theme_open: bool,
+    scheme_open: bool,
     allow_close: bool,
     error: Option<String>,
     focus_editor: bool,
@@ -229,6 +439,7 @@ impl Stillpad {
             update_download: Arc::default(),
             downloading: false,
             theme_open: false,
+            scheme_open: false,
             allow_close: false,
             error: None,
             focus_editor: true,
@@ -542,6 +753,7 @@ impl Stillpad {
         let mut install = None;
         let settings = &mut self.settings;
         let theme_open = &mut self.theme_open;
+        let scheme_open = &mut self.scheme_open;
         let mut changed = false;
         let mut theme_changed = false;
         let mut tab_changed = false;
@@ -558,7 +770,7 @@ impl Stillpad {
                     let label = egui::RichText::new(text)
                         .size(15.0)
                         .strong()
-                        .color(Color32::WHITE);
+                        .color(on_accent(p.accent));
                     let button = egui::Button::new(label)
                         .fill(p.accent)
                         .corner_radius(6.0);
@@ -573,44 +785,26 @@ impl Stillpad {
                 changed |= ui.checkbox(&mut settings.line_wrap, "Line wrap").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 changed |= ui.checkbox(&mut settings.show_whitespace, "Show whitespace").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 ui.separator();
-                let themes = [
+                let schemes: Vec<(Scheme, &str)> = SCHEMES.iter().map(|(s, _, n)| (*s, *n)).collect();
+                if dropdown(ui, "Theme", scheme_open, &mut settings.scheme, &schemes, None) {
+                    changed = true;
+                    theme_changed = true;
+                }
+                if *scheme_open {
+                    *theme_open = false;
+                }
+                let modes = [
                     (egui::ThemePreference::System, "Match Windows"),
                     (egui::ThemePreference::Light, "Light"),
                     (egui::ThemePreference::Dark, "Dark"),
                 ];
-                let current = themes.iter().find(|(t, _)| *t == settings.theme).map_or("Match Windows", |(_, n)| n);
-                let (row_rect, row) = ui.allocate_exact_size(egui::vec2(210.0, 28.0), egui::Sense::click());
-                if row.hovered() {
-                    ui.painter().rect_filled(row_rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
-                }
-                let text_color = ui.visuals().text_color();
-                let font = egui::TextStyle::Button.resolve(ui.style());
-                ui.painter().text(row_rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, "Theme", font.clone(), text_color);
-                let arrow_c = row_rect.right_center() - egui::vec2(12.0, 0.0);
-                let arrow = if *theme_open {
-                    vec![arrow_c + egui::vec2(-4.0, 2.5), arrow_c + egui::vec2(4.0, 2.5), arrow_c + egui::vec2(0.0, -2.5)]
-                } else {
-                    vec![arrow_c + egui::vec2(-4.0, -2.5), arrow_c + egui::vec2(4.0, -2.5), arrow_c + egui::vec2(0.0, 2.5)]
-                };
-                ui.painter().add(egui::Shape::convex_polygon(arrow, text_color, Stroke::NONE));
-                ui.painter().text(arrow_c - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, current, font, text_color);
-                if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    *theme_open = !*theme_open;
+                let fixed = settings.scheme.dark_only().then_some("Dark only");
+                if dropdown(ui, "Mode", theme_open, &mut settings.theme, &modes, fixed) {
+                    changed = true;
+                    theme_changed = true;
                 }
                 if *theme_open {
-                    for (choice, name) in themes {
-                        let picked = settings.theme == choice;
-                        let item = ui.add_sized(
-                            [210.0, 24.0],
-                            egui::Button::selectable(picked, format!("   {name}")),
-                        );
-                        if item.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !picked {
-                            settings.theme = choice;
-                            changed = true;
-                            theme_changed = true;
-                            *theme_open = false;
-                        }
-                    }
+                    *scheme_open = false;
                 }
                 if stepper(ui, "Text size", &mut settings.font_size, MIN_FONT_SIZE, MAX_FONT_SIZE) {
                     changed = true;
@@ -634,7 +828,9 @@ impl Stillpad {
             self.start_update(&tag, &ctx);
         }
         if theme_changed {
-            ctx.set_theme(self.settings.theme);
+            self.settings.scheme.make_current();
+            setup_style(&ctx);
+            ctx.set_theme(theme_preference(&self.settings));
         }
         if tab_changed {
             setup_fonts(&ctx, self.settings.tab_size);
@@ -1113,10 +1309,7 @@ impl eframe::App for Stillpad {
         self.resize_edges(&ctx);
 
         if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            let line = match ctx.theme() {
-                Theme::Light => Color32::from_rgb(0xC8, 0xC8, 0xC8),
-                Theme::Dark => Color32::from_rgb(0x3C, 0x3C, 0x3C),
-            };
+            let line = palette(ctx.theme()).outline;
             ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("outline")))
                 .rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, line), egui::StrokeKind::Inside);
         }
@@ -1266,6 +1459,7 @@ struct Settings {
     font_size: u32,
     show_whitespace: bool,
     tab_size: u32,
+    scheme: Scheme,
 }
 
 impl Default for Settings {
@@ -1281,6 +1475,7 @@ impl Default for Settings {
             font_size: EDITOR_FONT_SIZE,
             show_whitespace: false,
             tab_size: TAB_SIZE,
+            scheme: Scheme::Everforest,
         }
     }
 }
@@ -1303,6 +1498,7 @@ impl Settings {
                     "line_numbers" => settings.line_numbers = on,
                     "line_wrap" => settings.line_wrap = on,
                     "show_whitespace" => settings.show_whitespace = on,
+                    "scheme" => settings.scheme = Scheme::from_key(value),
                     "tab_size" => settings.tab_size = value.parse().unwrap_or(TAB_SIZE).clamp(MIN_TAB_SIZE, MAX_TAB_SIZE),
                     "update_check" => settings.update_check = on,
                     "update_asked" => settings.update_asked = on,
@@ -1331,7 +1527,7 @@ impl Settings {
         std::fs::write(
             Self::path(),
             format!(
-                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\ntab_size={}\n",
+                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\ntab_size={}\nscheme={}\n",
                 on_off(self.line_numbers),
                 on_off(self.line_wrap),
                 on_off(self.update_check),
@@ -1345,7 +1541,8 @@ impl Settings {
                 },
                 self.font_size,
                 on_off(self.show_whitespace),
-                self.tab_size
+                self.tab_size,
+                self.scheme.key()
             ),
         )
     }
@@ -1442,6 +1639,54 @@ fn draw_cross(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
     let s = Stroke::new(1.3, color);
     painter.line_segment([c + Vec2::new(-r, -r), c + Vec2::new(r, r)], s);
     painter.line_segment([c + Vec2::new(-r, r), c + Vec2::new(r, -r)], s);
+}
+
+fn dropdown<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    open: &mut bool,
+    value: &mut T,
+    options: &[(T, &str)],
+    fixed: Option<&str>,
+) -> bool {
+    let mut changed = false;
+    let sense = if fixed.is_some() { egui::Sense::hover() } else { egui::Sense::click() };
+    let (row_rect, row) = ui.allocate_exact_size(egui::vec2(210.0, 28.0), sense);
+    let text_color = ui.visuals().text_color();
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    ui.painter().text(row_rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), text_color);
+    if let Some(note) = fixed {
+        *open = false;
+        ui.painter().text(row_rect.right_center() - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, note, font, text_color.gamma_multiply(0.5));
+        return false;
+    }
+    if row.hovered() {
+        ui.painter().rect_filled(row_rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let current = options.iter().find(|(v, _)| *v == *value).map_or("", |(_, n)| *n);
+    let arrow_c = row_rect.right_center() - egui::vec2(12.0, 0.0);
+    let arrow = if *open {
+        vec![arrow_c + egui::vec2(-4.0, 2.5), arrow_c + egui::vec2(4.0, 2.5), arrow_c + egui::vec2(0.0, -2.5)]
+    } else {
+        vec![arrow_c + egui::vec2(-4.0, -2.5), arrow_c + egui::vec2(4.0, -2.5), arrow_c + egui::vec2(0.0, 2.5)]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(arrow, text_color, Stroke::NONE));
+    ui.painter().text(arrow_c - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, current, font, text_color);
+    if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        *open = !*open;
+    }
+    if *open {
+        for (choice, name) in options {
+            let picked = *value == *choice;
+            let item = ui.add_sized([210.0, 24.0], egui::Button::selectable(picked, format!("   {name}")));
+            if item.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !picked {
+                *value = *choice;
+                changed = true;
+                *open = false;
+            }
+        }
+    }
+    changed
 }
 
 fn stepper(ui: &mut egui::Ui, label: &str, value: &mut u32, min: u32, max: u32) -> bool {
