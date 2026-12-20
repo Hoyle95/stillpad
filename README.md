@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Stillpad in the Windows, Everforest and Solarized themes, dark and light" width="760">
+  <img src="assets/screenshot.png" alt="Stillpad in all eight themes: Windows, Everforest, Solarized, Gruvbox, Catppuccin and Rosé Pine in dark and light, then Nord and Dracula" width="760">
 </p>
 
 <p align="center">
