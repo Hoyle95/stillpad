@@ -64,7 +64,8 @@ On Mac and Linux, Stillpad tells you when there's an update and opens the downlo
 ## Features
 
 - Tabs: open, close, switch, and drag files onto the window
-- Your tabs come back when you reopen it, unsaved text included
+- Your tabs come back when you reopen it, unsaved text included, even after a crash
+- Asks before saving over a file another program has changed
 - Asks before closing a tab with unsaved changes
 - Keeps each file's line endings
 - Light and dark, following Windows or your choice
@@ -77,6 +78,7 @@ Click the stones at the top left.
 - **Line numbers**: off by default
 - **Line wrap**: on by default
 - **Show whitespace**: off by default; marks spaces with dots and tabs with arrows
+- **Auto save**: off by default; saves a file a second after you stop typing. Untitled tabs aren't saved to disk, but they still come back when you reopen Stillpad
 - **Theme**: Everforest (the default), Windows, Solarized, Gruvbox, Catppuccin, Rosé Pine, Nord or Dracula
 - **Mode**: Match Windows (the default), Light or Dark. Nord and Dracula are dark only
 - **Text size**: 15 by default, from 8 to 40

@@ -1,5 +1,23 @@
 # Changelog
 
+## Next
+
+- An Auto save setting under the stones: when it's on, a file saves itself a second after you stop typing. Off by default.
+- Unsaved tabs are now kept every couple of seconds, and straight away when you switch to another program, not only when you close the window. A crash or power cut no longer loses them. This also works while Stillpad is minimised.
+- Opening a file while Stillpad is already open adds a tab to that window, even when it's minimised, instead of opening a second window that could overwrite your tabs.
+- Saving is safer: Stillpad writes a new copy, checks it, then swaps it in. A failed save leaves the old file as it was. Hidden files now save.
+- If another program changes a file you have open, Stillpad asks before saving over it. Tabs with no unsaved changes update by themselves.
+- If a file you have open is deleted or moved, its tab is marked unsaved so the text is kept. If a different file later appears with that name, Stillpad keeps your text and asks before saving over it.
+- Saving a file that has other names (a hard link) updates every name.
+- Files in ANSI (Windows-1252), UTF-16 and UTF-8 with a BOM now open properly and save back the same way. Files that aren't text are refused.
+- An ANSI file only becomes UTF-8 if you say so. Auto save never changes it.
+- Stillpad tells you when a file mixes Windows and Unix line endings.
+- If a kept tab's file has gone, Stillpad says which one instead of dropping it quietly.
+- Several messages no longer replace each other: each one is shown in turn.
+- The open and save boxes now belong to the Stillpad window.
+- Long tab names end in a proper "…".
+- New files on Mac and Linux use their normal line endings. Saving there refuses read-only files, and the kept tabs are private to you.
+
 ## 0.3.0 (2026-12-20)
 
 - Stillpad now runs on Mac (`Stillpad-mac-0.3.0.zip`) and Linux (`Stillpad-linux-x86_64-0.3.0.tar.gz`). On both, Stillpad tells you about updates and opens the download page.
