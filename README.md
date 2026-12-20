@@ -6,8 +6,25 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Hoyle95/stillpad/releases/latest"><img src="https://img.shields.io/github/v/release/Hoyle95/stillpad?label=release&color=4a4f56" alt="Latest release"></a>
+  <a href="https://github.com/microsoft/winget-pkgs/tree/master/manifests/h/Hoyle95/Stillpad"><img src="https://img.shields.io/winget/v/Hoyle95.Stillpad?label=winget&color=6b717a" alt="Version on winget"></a>
+</p>
+
+<p align="center">
   <img src="assets/screenshot.png" alt="Stillpad with three tabs open" width="760">
 </p>
+
+## Install
+
+Download `StillpadSetup-0.1.0.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or use winget:
+
+```
+winget install stillpad
+```
+
+It installs just for you, with no admin needed. Windows may say "Windows protected your PC", because the installer isn't signed yet: click **More info**, then **Run anyway**.
+
+The installer can also make Stillpad your default for text files, or replace Notepad everywhere. Both are optional.
 
 ## Features
 
@@ -38,3 +55,7 @@ Settings and open files are both remembered between sessions.
 | Ctrl+Shift+S | Save as |
 | Ctrl+W | Close tab |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next or previous tab |
+
+## Changes
+
+See the [changelog](CHANGELOG.md).

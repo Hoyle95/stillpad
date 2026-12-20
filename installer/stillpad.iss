@@ -103,7 +103,7 @@ Root: HKCU; Subkey: "Software\Stillpad\Capabilities\FileAssociations"; ValueType
 
 [Run]
 Filename: "{app}\stillpad.exe"; Description: "Open Stillpad"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\stillpad.exe"; Flags: nowait skipifnotsilent
+Filename: "{app}\stillpad.exe"; Flags: nowait skipifnotsilent; Check: ReopenAfterUpdate
 
 [Code]
 const
@@ -111,6 +111,7 @@ const
 
 var
   DefaultButton: TNewButton;
+  UpdatingFromApp: Boolean;
 
 function DebuggerValue: String;
 begin
@@ -122,6 +123,40 @@ var
   Existing: String;
 begin
   Result := RegQueryStringValue(HKLM64, IFEOKey, 'Debugger', Existing) and (Pos('stillpad.exe', Lowercase(Existing)) > 0);
+end;
+
+procedure GetSystemTimeAsFileTime(var Time: TFileTime);
+external 'GetSystemTimeAsFileTime@kernel32.dll stdcall';
+
+function FileTimeValue(Time: TFileTime): Int64;
+begin
+  Result := Int64(Time.dwHighDateTime) * 4294967296 + Int64(Time.dwLowDateTime);
+end;
+
+function SessionJustSaved: Boolean;
+var
+  Found: TFindRec;
+  Current: TFileTime;
+  Age: Int64;
+begin
+  Result := False;
+  if not FindFirst(ExpandConstant('{localappdata}\Stillpad\session'), Found) then
+    exit;
+  FindClose(Found);
+  GetSystemTimeAsFileTime(Current);
+  Age := FileTimeValue(Current) - FileTimeValue(Found.LastWriteTime);
+  Result := (Age >= 0) and (Age <= 1200000000);
+end;
+
+function InitializeSetup: Boolean;
+begin
+  UpdatingFromApp := (ExpandConstant('{param:update|0}') = '1') or SessionJustSaved;
+  Result := True;
+end;
+
+function ReopenAfterUpdate: Boolean;
+begin
+  Result := UpdatingFromApp;
 end;
 
 procedure RunReg(Params: String);
