@@ -1,6 +1,6 @@
 # Changelog
 
-## Next
+## 0.4.0 (2026-12-20)
 
 - A new logo: the same three stones, now shaded. The small stones at the top left, and the icons in the taskbar and Alt+Tab, are drawn smoothly at any display scaling.
 - New installs start with the Windows theme. If you already use Stillpad, your theme stays as it is.
