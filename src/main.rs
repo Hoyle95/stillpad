@@ -25,6 +25,10 @@ const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 const AUTO_SAVE_DELAY: f64 = 1.0;
 const SESSION_DELAY: f64 = 2.0;
 const FIND_LIMIT: usize = 100_000;
+const ZOOM_STEP: f32 = 0.2;
+const STATUS_HEIGHT: f32 = 26.0;
+const FLOAT_GAP: f32 = 20.0;
+const FLOAT_ROW: f32 = 28.0;
 const GONE_CHECK: f64 = 5.0;
 const MESSAGE_KEY_DELAY: f64 = 0.5;
 const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1006,7 +1010,17 @@ struct Stillpad {
     find_select: bool,
     find_focus: bool,
     find_select_all: bool,
-    find_cache: (u64, String, usize, u64),
+    find_cache: (u64, String, bool, usize, u64),
+    goto_open: bool,
+    goto_text: String,
+    goto_focus: bool,
+    goto_select_all: bool,
+    reveal: Option<(u64, usize)>,
+    zoom_acc: f32,
+    count_key: (u64, usize, u64),
+    counts: (usize, usize),
+    place_key: (u64, usize, u64, usize),
+    place: (usize, usize),
     editor_select: Option<(u64, usize, usize)>,
     gone_checked_at: f64,
     conflict_close: bool,
@@ -1057,7 +1071,17 @@ impl Stillpad {
             find_select: false,
             find_focus: false,
             find_select_all: false,
-            find_cache: (u64::MAX, String::new(), 0, 0),
+            find_cache: (u64::MAX, String::new(), false, 0, 0),
+            goto_open: false,
+            goto_text: String::new(),
+            goto_focus: false,
+            goto_select_all: false,
+            reveal: None,
+            zoom_acc: 0.0,
+            count_key: (u64::MAX, 0, 0),
+            counts: (0, 0),
+            place_key: (u64::MAX, 0, 0, 0),
+            place: (1, 1),
             editor_select: None,
             gone_checked_at: f64::NEG_INFINITY,
             conflict_close: false,
@@ -1653,6 +1677,7 @@ impl Stillpad {
             }
         }
         self.find_last = (u64::MAX, String::new());
+        self.goto_open = false;
         self.find_open = true;
         self.find_focus = true;
         self.find_select_all = true;
@@ -1668,9 +1693,10 @@ impl Stillpad {
 
     fn refresh_find(&mut self) {
         let doc = &self.docs[self.active];
-        let cache = (doc.id, self.find_text.clone(), doc.text.len(), hash_bytes(doc.text.as_bytes()));
+        let case = self.settings.match_case;
+        let cache = (doc.id, self.find_text.clone(), case, doc.text.len(), hash_bytes(doc.text.as_bytes()));
         if self.find_cache != cache {
-            self.find_matches = find_matches(&doc.text, &self.find_text);
+            self.find_matches = find_matches(&doc.text, &self.find_text, case);
             self.find_cache = cache;
         }
         let key = (doc.id, self.find_text.clone());
@@ -1742,62 +1768,270 @@ impl Stillpad {
         };
         let mut step = 0;
         let mut close = false;
+        let mut case_clicked = false;
+        let case_on = self.settings.match_case;
         let focus = std::mem::take(&mut self.find_focus);
+        let bottom = self.float_bottom();
         let text = &mut self.find_text;
-        egui::Area::new(egui::Id::unique("find-bar"))
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-22.0, TAB_BAR_HEIGHT + 10.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(p.bar)
-                    .stroke(Stroke::new(1.0, p.outline))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(8, 6))
-                    .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(50) })
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(text)
-                                    .id(field_id)
-                                    .hint_text("Find")
-                                    .desired_width(200.0)
-                                    .font(FontId::proportional(14.0)),
-                            );
-                            if focus {
-                                resp.request_focus();
-                                ui.ctx().request_repaint();
-                            }
-                            let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                            if enter && (resp.lost_focus() || resp.has_focus()) {
-                                step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
-                                resp.request_focus();
-                            }
-                            let (label_rect, _) = ui.allocate_exact_size(Vec2::new(84.0, 26.0), Sense::hover());
-                            ui.painter().text(label_rect.center(), Align2::CENTER_CENTER, &count, FontId::proportional(12.0), p.text_dim);
-                            let up = icon_button(ui, "Previous (Shift+F3)");
-                            draw_chevron(ui.painter(), up.rect.center(), 4.5, true, p.text_dim);
-                            if up.clicked() {
-                                step = -1;
-                            }
-                            let down = icon_button(ui, "Next (F3)");
-                            draw_chevron(ui.painter(), down.rect.center(), 4.5, false, p.text_dim);
-                            if down.clicked() {
-                                step = 1;
-                            }
-                            let shut = icon_button(ui, "Close (Esc)");
-                            draw_cross(ui.painter(), shut.rect.center(), 4.5, p.text_dim);
-                            if shut.clicked() {
-                                close = true;
-                            }
-                        });
-                    });
-            });
+        let field_focused = ctx.memory(|m| m.has_focus(field_id));
+        float_box(ctx, "find-bar", bottom, &p, |ui| {
+            let resp = ui.add(box_field(ui, text, field_id, 200.0, &p, field_focused).hint_text("Find"));
+            if focus {
+                resp.request_focus();
+                ui.ctx().request_repaint();
+            }
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            if enter && (resp.lost_focus() || resp.has_focus()) {
+                step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
+                resp.request_focus();
+            }
+            let case = icon_button(ui, "Match case");
+            if case_on {
+                ui.painter().rect_filled(case.rect, 5.0, p.accent.gamma_multiply(0.35));
+            }
+            ui.painter().text(
+                case.rect.center(),
+                Align2::CENTER_CENTER,
+                "Aa",
+                FontId::proportional(13.0),
+                if case_on { p.text } else { p.text_dim },
+            );
+            if case.clicked() {
+                case_clicked = true;
+            }
+            box_label(ui, &count, 56.0, &p);
+            let up = icon_button(ui, "Previous (Shift+F3)");
+            draw_chevron(ui.painter(), up.rect.center(), 4.5, true, p.text_dim);
+            if up.clicked() {
+                step = -1;
+            }
+            let down = icon_button(ui, "Next (F3)");
+            draw_chevron(ui.painter(), down.rect.center(), 4.5, false, p.text_dim);
+            if down.clicked() {
+                step = 1;
+            }
+            let shut = icon_button(ui, "Close (Esc)");
+            draw_cross(ui.painter(), shut.rect.center(), 4.5, p.text_dim);
+            if shut.clicked() {
+                close = true;
+            }
+        });
+        if case_clicked {
+            self.settings.match_case = !self.settings.match_case;
+            self.find_last = (u64::MAX, String::new());
+            self.find_focus = true;
+            if let Err(e) = self.settings.save() {
+                self.say(format!("Couldn't save the settings.\n\n{e}"));
+            }
+        }
         if step != 0 {
             self.find_step(ctx, step);
         }
         if close {
             self.close_find();
+        }
+    }
+
+    fn float_bottom(&self) -> f32 {
+        if self.settings.status_bar { STATUS_HEIGHT + FLOAT_GAP } else { FLOAT_GAP }
+    }
+
+    fn line_count(&self) -> usize {
+        self.docs[self.active].text.bytes().filter(|&b| b == b'\n').count() + 1
+    }
+
+    fn cursor_of(&self, ctx: &egui::Context) -> (usize, usize, usize) {
+        let range = egui::TextEdit::load_state(ctx, self.editor_id()).and_then(|s| s.cursor.char_range());
+        match range {
+            Some(range) => {
+                let [a, b] = range.sorted_cursors();
+                (range.primary.index.0, a.index.0, b.index.0)
+            }
+            None => (0, 0, 0),
+        }
+    }
+
+    fn open_goto(&mut self, ctx: &egui::Context) {
+        let (at, _, _) = self.cursor_of(ctx);
+        let line = self.docs[self.active].text.chars().take(at).filter(|&c| c == '\n').count() + 1;
+        self.goto_text = line.to_string();
+        self.find_open = false;
+        self.goto_open = true;
+        self.goto_focus = true;
+        self.goto_select_all = true;
+    }
+
+    fn close_goto(&mut self) {
+        self.goto_open = false;
+        self.focus_editor = true;
+    }
+
+    fn go_to_line(&mut self) {
+        let Ok(wanted) = self.goto_text.trim().parse::<usize>() else {
+            return;
+        };
+        let line = wanted.clamp(1, self.line_count());
+        let doc = &self.docs[self.active];
+        let mut at = 0;
+        let mut seen = 1;
+        for c in doc.text.chars() {
+            if seen == line {
+                break;
+            }
+            at += 1;
+            if c == '\n' {
+                seen += 1;
+            }
+        }
+        self.editor_select = Some((doc.id, at, at));
+        self.reveal = Some((doc.id, at));
+        self.close_goto();
+    }
+
+    fn goto_bar(&mut self, ctx: &egui::Context) {
+        if !self.goto_open || self.has_dialog() {
+            return;
+        }
+        let p = palette(ctx.theme());
+        let field_id = egui::Id::unique("goto-field");
+        if self.goto_select_all && ctx.memory(|m| m.has_focus(field_id)) {
+            self.goto_select_all = false;
+            let mut state = egui::TextEdit::load_state(ctx, field_id).unwrap_or_default();
+            let len = self.goto_text.chars().count();
+            state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(len),
+            )));
+            state.store(ctx, field_id);
+        }
+        let of = format!("of {}", group_digits(self.line_count()));
+        let focus = std::mem::take(&mut self.goto_focus);
+        let mut go = false;
+        let mut close = false;
+        let bottom = self.float_bottom();
+        let text = &mut self.goto_text;
+        let field_focused = ctx.memory(|m| m.has_focus(field_id));
+        float_box(ctx, "goto-bar", bottom, &p, |ui| {
+            box_label(ui, "Line", 0.0, &p);
+            let resp = ui.add(box_field(ui, text, field_id, 80.0, &p, field_focused));
+            if resp.changed() {
+                text.retain(|c| c.is_ascii_digit());
+                text.truncate(12);
+            }
+            if focus {
+                resp.request_focus();
+                ui.ctx().request_repaint();
+            }
+            if ui.input(|i| i.key_pressed(Key::Enter)) && (resp.lost_focus() || resp.has_focus()) {
+                go = true;
+            }
+            box_label(ui, &of, 0.0, &p);
+            let go_button = icon_button(ui, "Go (Enter)");
+            draw_arrow(ui.painter(), go_button.rect.center(), 5.0, p.text_dim);
+            if go_button.clicked() {
+                go = true;
+            }
+            let shut = icon_button(ui, "Close (Esc)");
+            draw_cross(ui.painter(), shut.rect.center(), 4.5, p.text_dim);
+            if shut.clicked() {
+                close = true;
+            }
+        });
+        if go {
+            self.go_to_line();
+        } else if close {
+            self.close_goto();
+        }
+    }
+
+    fn set_font_size(&mut self, size: u32) {
+        let size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if size != self.settings.font_size {
+            self.settings.font_size = size;
+            if let Err(e) = self.settings.save() {
+                self.say(format!("Couldn't save the settings.\n\n{e}"));
+            }
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let p = palette(ui.ctx().theme());
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, p.bar);
+        let (at, start, end) = self.cursor_of(ui.ctx());
+        let doc = &self.docs[self.active];
+        let hash = hash_bytes(doc.text.as_bytes());
+        let key = (doc.id, doc.text.len(), hash);
+        if self.count_key != key {
+            self.counts = (doc.text.split_whitespace().count(), doc.text.chars().count());
+            self.count_key = key;
+        }
+        let place_key = (doc.id, doc.text.len(), hash, at);
+        if self.place_key != place_key {
+            let mut line = 1;
+            let mut col = 1;
+            for c in doc.text.chars().take(at) {
+                if c == '\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+            }
+            self.place = (line, col);
+            self.place_key = place_key;
+        }
+        let (line, col) = self.place;
+        let (words, chars) = self.counts;
+        let selected = end.saturating_sub(start);
+        let font = FontId::proportional(12.0);
+        let mut place = format!("Ln {}, Col {}", group_digits(line), group_digits(col));
+        if selected > 0 {
+            place.push_str(&format!("  ({} selected)", group_digits(selected)));
+        }
+        let place_w = ui.painter().layout_no_wrap(place.clone(), font.clone(), p.text_dim).size().x;
+        let place_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 8.0, rect.top()), Vec2::new(place_w + 12.0, rect.height()));
+        let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let place_resp = ui
+            .interact(place_rect, ui.scope_id().with("place"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Go to line ({key}+G)"));
+        if place_resp.hovered() {
+            ui.painter().rect_filled(place_rect.shrink2(Vec2::new(0.0, 3.0)), 4.0, p.button_hover);
+        }
+        ui.painter().text(place_rect.center(), Align2::CENTER_CENTER, &place, font.clone(), p.text_dim);
+        let parts = [
+            format!("{} {}, {} {}", group_digits(words), if words == 1 { "word" } else { "words" }, group_digits(chars), if chars == 1 { "character" } else { "characters" }),
+            format!("{}%", (self.settings.font_size * 100 + EDITOR_FONT_SIZE / 2) / EDITOR_FONT_SIZE),
+            if doc.crlf { "Windows (CRLF)".to_owned() } else { "Unix (LF)".to_owned() },
+            match doc.encoding {
+                Encoding::Utf8 => "UTF-8",
+                Encoding::Utf8Bom => "UTF-8 with BOM",
+                Encoding::Utf16Le => "UTF-16 LE",
+                Encoding::Utf16Be => "UTF-16 BE",
+                Encoding::Ansi => "ANSI",
+            }
+            .to_owned(),
+        ];
+        let mut x = rect.right() - 16.0;
+        for (n, part) in parts.iter().rev().enumerate() {
+            let w = ui.painter().layout_no_wrap(part.clone(), font.clone(), p.text_dim).size().x;
+            if x - w < place_rect.right() + 12.0 {
+                break;
+            }
+            ui.painter().text(egui::pos2(x, rect.center().y), Align2::RIGHT_CENTER, part, font.clone(), p.text_dim);
+            x -= w;
+            if n + 1 < parts.len() {
+                x -= 14.0;
+                ui.painter().line_segment(
+                    [egui::pos2(x, rect.top() + 8.0), egui::pos2(x, rect.bottom() - 8.0)],
+                    Stroke::new(1.0, p.outline),
+                );
+                x -= 14.0;
+            }
+        }
+        if place_resp.clicked() {
+            self.open_goto(ui.ctx());
         }
     }
 
@@ -1837,8 +2071,28 @@ impl Stillpad {
         } else if pressed(KeyboardShortcut::new(Modifiers::NONE, Key::F3)) {
             self.find_step(ctx, 1);
         }
-        if self.find_open && !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)) {
-            self.close_find();
+        if pressed(ctrl(Key::G)) {
+            self.open_goto(ctx);
+        }
+        if !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)) {
+            if self.goto_open {
+                self.close_goto();
+            } else if self.find_open {
+                self.close_find();
+            }
+        }
+        let zoom = ctx.input(|i| i.zoom_delta());
+        if zoom == 1.0 {
+            self.zoom_acc = 0.0;
+        } else {
+            self.zoom_acc += zoom.ln();
+            if self.zoom_acc >= ZOOM_STEP * 0.75 {
+                self.zoom_acc -= ZOOM_STEP;
+                self.set_font_size(self.settings.font_size + 1);
+            } else if self.zoom_acc <= -ZOOM_STEP * 0.75 {
+                self.zoom_acc += ZOOM_STEP;
+                self.set_font_size(self.settings.font_size.saturating_sub(1));
+            }
         }
         if pressed(ctrl(Key::O)) {
             self.pending = Some(FileAction::Open);
@@ -1850,20 +2104,12 @@ impl Stillpad {
         let smaller = pressed(ctrl(Key::Minus));
         let reset = pressed(ctrl(Key::Num0));
         let size = self.settings.font_size;
-        let new_size = if reset {
-            EDITOR_FONT_SIZE
+        if reset {
+            self.set_font_size(EDITOR_FONT_SIZE);
         } else if bigger {
-            (size + 1).min(MAX_FONT_SIZE)
+            self.set_font_size(size + 1);
         } else if smaller {
-            size.saturating_sub(1).max(MIN_FONT_SIZE)
-        } else {
-            size
-        };
-        if new_size != size {
-            self.settings.font_size = new_size;
-            if let Err(e) = self.settings.save() {
-                self.say(format!("Couldn't save the settings.\n\n{e}"));
-            }
+            self.set_font_size(size.saturating_sub(1));
         }
     }
 
@@ -1957,6 +2203,7 @@ impl Stillpad {
                     (MenuFile::Save, "Save", format!("{key}+S")),
                     (MenuFile::SaveAs, "Save as…", format!("{key}+Shift+S")),
                     (MenuFile::Find, "Find…", format!("{key}+F")),
+                    (MenuFile::GoTo, "Go to line…", format!("{key}+G")),
                 ];
                 for (action, label, shortcut) in items {
                     if menu_item(ui, label, &shortcut).clicked() {
@@ -1968,6 +2215,7 @@ impl Stillpad {
                 changed |= ui.checkbox(&mut settings.line_numbers, "Line numbers").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 changed |= ui.checkbox(&mut settings.line_wrap, "Line wrap").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 changed |= ui.checkbox(&mut settings.show_whitespace, "Show whitespace").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                changed |= ui.checkbox(&mut settings.status_bar, "Status bar").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 changed |= ui.checkbox(&mut settings.auto_save, "Auto save").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 ui.separator();
                 let schemes: Vec<(Scheme, &str)> = SCHEMES.iter().map(|(s, _, n)| (*s, *n)).collect();
@@ -2028,6 +2276,10 @@ impl Stillpad {
                 self.open_find(&ctx);
                 self.focus_editor = false;
             }
+            Some(MenuFile::GoTo) => {
+                self.open_goto(&ctx);
+                self.focus_editor = false;
+            }
             None => {}
         }
         if theme_changed {
@@ -2058,6 +2310,8 @@ impl Stillpad {
 
         let mut switch_to = None;
         let mut close = None;
+        let mut tab_rects = Vec::new();
+        let mut dragged = None;
 
         let mut tabs_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs_rect));
         let ui = &mut tabs_ui;
@@ -2068,11 +2322,17 @@ impl Stillpad {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for (i, doc) in self.docs.iter().enumerate() {
                         let active = i == self.active;
-                        let (tab_rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(tab_w, TAB_BAR_HEIGHT),
-                            Sense::click(),
-                        );
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let (tab_rect, _) = ui.allocate_exact_size(Vec2::new(tab_w, TAB_BAR_HEIGHT), Sense::hover());
+                        let resp = ui.interact(tab_rect, ui.scope_id().with(("tab", doc.id)), Sense::click_and_drag());
+                        tab_rects.push(tab_rect);
+                        if resp.dragged() {
+                            dragged = Some(i);
+                        }
+                        let resp = if resp.dragged() {
+                            resp.on_hover_cursor(egui::CursorIcon::Grabbing)
+                        } else {
+                            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        };
                         let body = egui::Rect::from_min_max(
                             egui::pos2(tab_rect.left(), tab_rect.bottom() - tab_h),
                             tab_rect.max,
@@ -2153,6 +2413,19 @@ impl Stillpad {
             if self.active != i {
                 self.active = i;
                 self.focus_editor = true;
+            }
+        }
+        if let (Some(from), Some(pointer)) = (dragged, ctx.pointer_interact_pos()) {
+            let to = tab_rects
+                .iter()
+                .position(|r| pointer.x < r.right())
+                .unwrap_or(tab_rects.len().saturating_sub(1));
+            if to != from && to < self.docs.len() {
+                let active_id = self.docs[self.active].id;
+                let doc = self.docs.remove(from);
+                self.docs.insert(to, doc);
+                self.active = self.index_of(active_id).unwrap_or(to);
+                self.session_changed = true;
             }
         }
         if let Some(i) = close {
@@ -2320,6 +2593,12 @@ impl Stillpad {
                     }
                     let under = ui.painter().add(egui::Shape::Noop);
                     let out = edit.show(ui);
+                    if let Some((reveal_doc, at)) = self.reveal.take() {
+                        if reveal_doc == doc_id {
+                            let spot = out.galley.pos_from_cursor(egui::text::CCursor::new(at)).translate(out.galley_pos.to_vec2());
+                            ui.scroll_to_rect(spot.expand(40.0), Some(egui::Align::Center));
+                        }
+                    }
                     if find_open && !self.find_matches.is_empty() {
                         let clip = ui.clip_rect();
                         let matches = &self.find_matches;
@@ -2715,6 +2994,16 @@ impl eframe::App for Stillpad {
             .show(ui, |ui| self.tab_bar(ui));
 
         self.find_bar(&ctx);
+        self.goto_bar(&ctx);
+
+        if self.settings.status_bar {
+            egui::Panel::bottom("status")
+                .exact_size(STATUS_HEIGHT)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| self.status_bar(ui));
+        }
 
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(palette(ctx.theme()).editor))
@@ -2747,6 +3036,19 @@ enum MenuFile {
     Save,
     SaveAs,
     Find,
+    GoTo,
+}
+
+fn group_digits(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn fold_case(c: char) -> char {
@@ -2757,12 +3059,13 @@ fn fold_case(c: char) -> char {
     }
 }
 
-fn find_matches(text: &str, needle: &str) -> Vec<(usize, usize)> {
-    let needle: Vec<char> = needle.chars().map(fold_case).collect();
+fn find_matches(text: &str, needle: &str, match_case: bool) -> Vec<(usize, usize)> {
+    let fold = |c: char| if match_case { c } else { fold_case(c) };
+    let needle: Vec<char> = needle.chars().map(fold).collect();
     if needle.is_empty() {
         return Vec::new();
     }
-    let hay: Vec<char> = text.chars().map(fold_case).collect();
+    let hay: Vec<char> = text.chars().map(fold).collect();
     let mut found = Vec::new();
     let mut i = 0;
     while i + needle.len() <= hay.len() && found.len() < FIND_LIMIT {
@@ -2783,8 +3086,60 @@ fn draw_chevron(painter: &egui::Painter, c: egui::Pos2, r: f32, up: bool, color:
     painter.line_segment([c + Vec2::new(0.0, -dy), c + Vec2::new(r, dy)], s);
 }
 
+fn draw_arrow(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    painter.line_segment([c + Vec2::new(-r, 0.0), c + Vec2::new(r, 0.0)], s);
+    painter.line_segment([c + Vec2::new(r * 0.2, -r * 0.8), c + Vec2::new(r, 0.0)], s);
+    painter.line_segment([c + Vec2::new(r * 0.2, r * 0.8), c + Vec2::new(r, 0.0)], s);
+}
+
+fn float_box(ctx: &egui::Context, id: &str, bottom: f32, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Area::new(egui::Id::unique(id))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-FLOAT_GAP, -bottom))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(p.bar)
+                .stroke(Stroke::new(1.0, p.outline))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::same(6))
+                .shadow(egui::epaint::Shadow { offset: [0, 0], blur: 12, spread: 0, color: Color32::from_black_alpha(40) })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                        add(ui);
+                    });
+                });
+        });
+}
+
+fn box_field<'a>(ui: &egui::Ui, text: &'a mut String, id: egui::Id, width: f32, p: &Palette, focused: bool) -> egui::TextEdit<'a> {
+    let font = FontId::proportional(14.0);
+    let row = ui.painter().layout_no_wrap("Ag".to_owned(), font.clone(), p.text).size().y;
+    let above = ((FLOAT_ROW - 2.0 - row) / 2.0).floor().max(0.0) as i8;
+    let below = (FLOAT_ROW - 2.0 - row - above as f32).ceil().max(0.0) as i8;
+    egui::TextEdit::singleline(text)
+        .id(id)
+        .font(font)
+        .desired_width(width)
+        .frame(
+            egui::Frame::NONE
+                .fill(p.editor)
+                .stroke(Stroke::new(1.0, if focused { p.accent } else { p.outline }))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin { left: 9, right: 9, top: above, bottom: below }),
+        )
+}
+
+fn box_label(ui: &mut egui::Ui, text: &str, min_width: f32, p: &Palette) {
+    let font = FontId::proportional(12.0);
+    let w = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), p.text_dim).size().x;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w.max(min_width) + 4.0, FLOAT_ROW), Sense::hover());
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, p.text_dim);
+}
+
 fn icon_button(ui: &mut egui::Ui, hint: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(FLOAT_ROW), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
     if resp.hovered() {
         ui.painter().rect_filled(rect, 5.0, palette(ui.ctx().theme()).button_hover);
@@ -3104,6 +3459,8 @@ struct Settings {
     auto_save: bool,
     tab_size: u32,
     scheme: Scheme,
+    status_bar: bool,
+    match_case: bool,
 }
 
 impl Default for Settings {
@@ -3121,6 +3478,8 @@ impl Default for Settings {
             auto_save: false,
             tab_size: TAB_SIZE,
             scheme: Scheme::Windows,
+            status_bar: false,
+            match_case: false,
         }
     }
 }
@@ -3145,6 +3504,8 @@ impl Settings {
                     "line_wrap" => settings.line_wrap = on,
                     "show_whitespace" => settings.show_whitespace = on,
                     "auto_save" => settings.auto_save = on,
+                    "status_bar" => settings.status_bar = on,
+                    "match_case" => settings.match_case = on,
                     "scheme" => settings.scheme = Scheme::from_key(value),
                     "tab_size" => settings.tab_size = value.parse().unwrap_or(TAB_SIZE).clamp(MIN_TAB_SIZE, MAX_TAB_SIZE),
                     "update_check" => settings.update_check = on,
@@ -3173,7 +3534,7 @@ impl Settings {
         write_private(
             &Self::path(),
             format!(
-                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\nauto_save={}\ntab_size={}\nscheme={}\n",
+                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\nauto_save={}\ntab_size={}\nscheme={}\nstatus_bar={}\nmatch_case={}\n",
                 on_off(self.line_numbers),
                 on_off(self.line_wrap),
                 on_off(self.update_check),
@@ -3189,7 +3550,9 @@ impl Settings {
                 on_off(self.show_whitespace),
                 on_off(self.auto_save),
                 self.tab_size,
-                self.scheme.key()
+                self.scheme.key(),
+                on_off(self.status_bar),
+                on_off(self.match_case)
             )
             .as_bytes(),
         )
@@ -5951,11 +6314,13 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn finding_ignores_case_and_counts_characters() {
-        assert_eq!(find_matches("Héllo héllo HÉLLO", "héllo"), vec![(0, 5), (6, 11), (12, 17)]);
-        assert_eq!(find_matches("aaaa", "aa"), vec![(0, 2), (2, 4)]);
-        assert_eq!(find_matches("😀ab ab", "AB"), vec![(1, 3), (4, 6)]);
-        assert!(find_matches("anything", "").is_empty());
-        assert!(find_matches("short", "longer than it").is_empty());
+        assert_eq!(find_matches("Héllo héllo HÉLLO", "héllo", false), vec![(0, 5), (6, 11), (12, 17)]);
+        assert_eq!(find_matches("Héllo héllo HÉLLO", "héllo", true), vec![(6, 11)]);
+        assert_eq!(find_matches("aaaa", "aa", false), vec![(0, 2), (2, 4)]);
+        assert_eq!(find_matches("😀ab ab", "AB", false), vec![(1, 3), (4, 6)]);
+        assert!(find_matches("😀ab ab", "AB", true).is_empty());
+        assert!(find_matches("anything", "", false).is_empty());
+        assert!(find_matches("short", "longer than it", false).is_empty());
     }
 
     fn selection_of(screen: &Screen, app: &Stillpad) -> Option<(usize, usize)> {
@@ -6021,6 +6386,172 @@ mod tests {
         app.asking = Some(app.docs[1].id);
         screen.settle(&mut app);
         assert!(app.find_open, "a question hides the find box but doesn't close it");
+    }
+
+    fn select(screen: &Screen, app: &Stillpad, start: usize, end: usize) {
+        let id = editor_of(app).unwrap();
+        let mut state = egui::TextEdit::load_state(&screen.ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(start), egui::text::CCursor::new(end))));
+        state.store(&screen.ctx, id);
+    }
+
+    #[test]
+    fn match_case_finds_only_the_same_capitals_and_is_remembered() {
+        let dir = sandbox("find-case");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "Cat cat CAT").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        screen.press(&mut app, command(), Key::F);
+        screen.show(&mut app, vec![egui::Event::Text("cat".into())], Modifiers::NONE);
+        screen.settle(&mut app);
+        assert_eq!(app.find_matches.len(), 3);
+        app.settings.match_case = true;
+        screen.settle(&mut app);
+        assert_eq!(app.find_matches, vec![(4, 7)], "match case must leave out other capitals");
+        assert_eq!(app.find_index, Some(0));
+        app.settings.status_bar = true;
+        app.settings.save().unwrap();
+        let back = Settings::load();
+        assert!(back.match_case && back.status_bar, "both settings should be kept");
+        assert!(!Settings::default().match_case && !Settings::default().status_bar, "both start off");
+    }
+
+    #[test]
+    fn ctrl_g_goes_to_a_line_and_keeps_numbers_in_range() {
+        let dir = sandbox("goto");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one\ntwo\nthree\nfour").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        select(&screen, &app, 5, 5);
+        screen.press(&mut app, command(), Key::G);
+        screen.settle(&mut app);
+        assert!(app.goto_open);
+        assert_eq!(app.goto_text, "2", "it starts on the line the cursor is on");
+        assert_eq!(screen.focus(), Some(egui::Id::unique("goto-field")));
+        screen.show(&mut app, vec![egui::Event::Text("3x".into())], Modifiers::NONE);
+        screen.settle(&mut app);
+        assert_eq!(app.goto_text, "3", "only digits, replacing the number that was there");
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        screen.settle(&mut app);
+        assert!(!app.goto_open);
+        assert_eq!(screen.focus(), editor_of(&app), "the keyboard goes back to the text");
+        assert_eq!(selection_of(&screen, &app), Some((8, 8)), "the cursor should be at the start of line 3");
+        screen.press(&mut app, command(), Key::G);
+        screen.settle(&mut app);
+        assert_eq!(app.goto_text, "3");
+        screen.show(&mut app, vec![egui::Event::Text("99".into())], Modifiers::NONE);
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        screen.settle(&mut app);
+        assert_eq!(selection_of(&screen, &app), Some((14, 14)), "past the end goes to the last line");
+        screen.press(&mut app, command(), Key::G);
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        screen.settle(&mut app);
+        assert!(!app.goto_open, "Escape closes it");
+        assert_eq!(selection_of(&screen, &app), Some((14, 14)), "Escape doesn't move the cursor");
+        assert_eq!(texts(&app), vec!["one\ntwo\nthree\nfour"]);
+    }
+
+    #[test]
+    fn the_status_bar_counts_and_shows_where_the_cursor_is() {
+        let dir = sandbox("status");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one two\r\nthree").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        assert!(!app.settings.status_bar);
+        app.settings.status_bar = true;
+        select(&screen, &app, 9, 11);
+        screen.settle(&mut app);
+        assert_eq!(app.counts, (3, 13));
+        assert_eq!(app.place, (2, 4), "line 2, column 4");
+        screen.show(&mut app, vec![egui::Event::Text("!".into())], Modifiers::NONE);
+        screen.settle(&mut app);
+        assert_eq!(app.counts, (3, 12), "counts follow the text");
+        screen.click(&mut app, 30.0, 640.0 - STATUS_HEIGHT / 2.0);
+        screen.settle(&mut app);
+        assert!(app.goto_open, "clicking the line and column opens Go to line");
+    }
+
+    #[test]
+    fn ctrl_and_the_wheel_change_the_text_size_one_step_a_notch() {
+        let dir = sandbox("wheel");
+        let mut app = app(Vec::new(), true);
+        let _ = dir;
+        let mut screen = Screen::new(&mut app);
+        let notch = |up: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, up),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: command(),
+        };
+        let before = app.settings.font_size;
+        screen.show(&mut app, vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0)), notch(1.0)], command());
+        for _ in 0..40 {
+            screen.show(&mut app, Vec::new(), command());
+        }
+        assert_eq!(app.settings.font_size, before + 1);
+        screen.show(&mut app, vec![notch(-1.0)], command());
+        for _ in 0..40 {
+            screen.show(&mut app, Vec::new(), command());
+        }
+        screen.show(&mut app, vec![notch(-1.0)], command());
+        for _ in 0..40 {
+            screen.show(&mut app, Vec::new(), command());
+        }
+        assert_eq!(app.settings.font_size, before - 1);
+        assert_eq!(Settings::load().font_size, before - 1, "the new size was not saved");
+        screen.show(&mut app, vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }], Modifiers::NONE);
+        for _ in 0..40 {
+            screen.show(&mut app, Vec::new(), Modifiers::NONE);
+        }
+        assert_eq!(app.settings.font_size, before - 1, "the wheel alone scrolls, it doesn't resize");
+    }
+
+    #[test]
+    fn dragging_a_tab_moves_it_and_keeps_the_same_tab_shown() {
+        let dir = sandbox("drag-tabs");
+        let paths: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| dir.join(format!("{n}.txt"))).collect();
+        for p in &paths {
+            std::fs::write(p, p.file_name().unwrap().to_string_lossy().as_bytes()).unwrap();
+        }
+        let mut app = app(paths.clone(), true);
+        app.active = 1;
+        let mut screen = Screen::new(&mut app);
+        let names = |app: &Stillpad| app.docs.iter().map(|d| d.name()).collect::<Vec<_>>();
+        assert_eq!(names(&app), ["a.txt", "b.txt", "c.txt"]);
+        let drag = |screen: &mut Screen, app: &mut Stillpad, from: f32, to: f32| {
+            let y = 22.0;
+            let at = |x: f32| egui::Event::PointerMoved(egui::pos2(x, y));
+            let button = |x: f32, pressed| egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            screen.show(app, vec![at(from)], Modifiers::NONE);
+            screen.show(app, vec![button(from, true)], Modifiers::NONE);
+            let steps = 12;
+            for k in 1..=steps {
+                screen.show(app, vec![at(from + (to - from) * k as f32 / steps as f32)], Modifiers::NONE);
+            }
+            screen.show(app, vec![button(to, false)], Modifiers::NONE);
+            screen.settle(app);
+        };
+        app.session_changed = false;
+        drag(&mut screen, &mut app, 60.0, 760.0);
+        assert_eq!(names(&app), ["b.txt", "c.txt", "a.txt"], "a should have moved to the end");
+        assert_eq!(app.docs[app.active].name(), "a.txt", "the dragged tab is the one shown");
+        assert!(app.session_changed, "the new order should be kept for next time");
+        let c_x = 40.0 + 2.0 + 220.0 * 1.5;
+        drag(&mut screen, &mut app, c_x, 45.0);
+        assert_eq!(names(&app), ["c.txt", "b.txt", "a.txt"]);
+        assert_eq!(app.docs[app.active].name(), "c.txt");
+        assert_eq!(texts(&app), vec!["c.txt", "b.txt", "a.txt"], "moving tabs must never change text");
+        assert!(app.docs.iter().all(|d| !d.dirty()));
     }
 
     #[test]
