@@ -12,10 +12,10 @@
 </p>
 
 <details>
-<summary><b>See all eight themes</b></summary>
+<summary><b>See all twelve themes</b></summary>
 <br>
 <p align="center">
-  <img src="assets/screenshot.png" alt="Stillpad in all eight themes: Windows, Everforest, Solarized, Gruvbox, Catppuccin and Rosé Pine in dark and light, then Nord and Dracula" width="760">
+  <img src="assets/screenshot.png" alt="Stillpad in all twelve themes: Windows, Everforest, Solarized, Gruvbox, Catppuccin, Rosé Pine, Pink Candy and Hello Kathy in dark and light, then Nord, Dracula, Fairy Floss and Soft Era" width="760">
 </p>
 </details>
 
@@ -26,37 +26,21 @@
 
 ### Windows
 
-Download `Stillpad-installer-0.3.0.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or use winget:
+Download `Stillpad-installer-0.3.0.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or run `winget install stillpad`. It installs just for you, with no admin needed. The installer isn't signed yet, so if Windows says "Windows protected your PC", click **More info**, then **Run anyway**.
 
-```
-winget install stillpad
-```
-
-It installs just for you, with no admin needed. Windows may say "Windows protected your PC", because the installer isn't signed yet: click **More info**, then **Run anyway**.
-
-The installer adds Stillpad to your PATH, so `stillpad notes.txt` works in a new terminal (you can untick this). It can also make Stillpad your default for text files, or replace Notepad everywhere. Both are optional.
-
-Replace Notepad is best on a PC only you use. It points Windows' Notepad at the copy of Stillpad in your own folder, so a program running as you could swap that file and gain admin rights the next time Notepad is started as admin.
+The installer adds Stillpad to your PATH, so `stillpad notes.txt` works in a new terminal (you can untick this). It can also make Stillpad your default for text files, or replace Notepad everywhere. Replace Notepad is best on a PC only you use: it points Windows' Notepad at Stillpad in your own folder, so a program running as you could swap that file and gain admin rights the next time Notepad is started as admin.
 
 ### Windows portable
 
-Prefer not to install anything? Download `Stillpad-portable-0.3.0.exe` from the same release, put it in a folder of its own, and run it.
-
-- It's one file: nothing to unpack, nothing installed
-- Your tabs and settings stay beside it, in a `Stillpad data` folder
-- Nothing is written anywhere else on the PC, so it works from a USB stick
-- It updates itself, like the installed version
-- To remove it, delete the folder
+Download `Stillpad-portable-0.3.0.exe`, put it in a folder of its own, and run it. It's one file and installs nothing. Your tabs and settings stay beside it in a `Stillpad data` folder, and nothing is written anywhere else, so it works from a USB stick. It updates itself, and deleting the folder removes it.
 
 ### Mac
 
-Download `Stillpad-mac-0.3.0.zip` from the latest release, open it, and drag Stillpad into Applications. It runs on Apple silicon and Intel Macs, macOS 11 or later.
-
-It isn't signed by Apple yet, so the first time macOS won't open it. Go to **System Settings**, then **Privacy & Security**, and click **Open Anyway** next to Stillpad. After that it opens normally.
+For Apple silicon or Intel Macs, macOS 11 or later. Download `Stillpad-mac-0.3.0.zip`, open it, and drag Stillpad into Applications. It isn't signed by Apple yet, so the first time, go to **System Settings**, then **Privacy & Security**, and click **Open Anyway** next to Stillpad.
 
 ### Linux
 
-Download `Stillpad-linux-x86_64-0.3.0.tar.gz` from the latest release, unpack it, and run `./stillpad` from the folder. To add it to your apps menu:
+Download `Stillpad-linux-x86_64-0.3.0.tar.gz`, unpack it, and run `./stillpad`. To add it to your apps menu:
 
 ```
 cp stillpad ~/.local/bin/
@@ -64,51 +48,52 @@ cp stillpad.png ~/.local/share/icons/
 cp stillpad.desktop ~/.local/share/applications/
 ```
 
-On Mac and Linux, Stillpad tells you when there's an update and opens the download page. It doesn't install the update itself.
+On Mac and Linux, Stillpad tells you when there's an update and opens the download page, but doesn't install it itself.
 
 ## Features
 
-- Tabs: open, close, switch, drag to reorder, and drag files onto the window
+- Tabs: drag them to reorder, scroll over them to switch, or drag files onto the window
 - Your tabs come back when you reopen it, unsaved text included, even after a crash
-- Asks before saving over a file another program has changed
-- Asks before closing a tab with unsaved changes
+- Asks before closing unsaved work, or saving over a file another program has changed
 - Keeps each file's line endings
 - Find, with every match highlighted, and Go to line
-- Light and dark, following Windows or your choice
-- No title bar, and one small menu: just your text. A status bar is there if you want one
+- Twelve themes, light and dark
+- No title bar and one small menu: just your text
 
 ## Settings
 
-Click the stones at the top left. The same menu also has New tab, Open, Save, Save as, Find and Go to line.
+Click the stones at the top left. The same menu has New tab, Open, Save, Save as, Find and Go to line. Settings and open tabs are remembered.
 
-- **Line numbers**: off by default
-- **Line wrap**: on by default
-- **Show whitespace**: off by default; marks spaces with dots and tabs with arrows
-- **Status bar**: off by default; shows the line and column, words and characters, text size, line endings and encoding. Click the line and column to go to a line
-- **Auto save**: off by default; saves a file a second after you stop typing. Untitled tabs aren't saved to disk, but they still come back when you reopen Stillpad
-- **Theme**: Windows (the default), Everforest, Solarized, Gruvbox, Catppuccin, Rosé Pine, Nord or Dracula
-- **Mode**: Match Windows (the default), Light or Dark. Nord and Dracula are dark only
-- **Text size**: 15 by default, from 8 to 40
-- **Tab size**: how wide a tab looks, 4 spaces by default, from 1 to 8
-- **Check for updates daily**: asked on first start; it only asks GitHub whether there's a newer version
-
-Settings and open files are both remembered between sessions.
+| Setting | Default | |
+|---|---|---|
+| Line numbers | Off | |
+| Line wrap | On | |
+| Show whitespace | Off | Dots for spaces, arrows for tabs |
+| Status bar | Off | Line and column, words and characters, text size, line endings and encoding. Click the line and column to go to a line |
+| Auto save | Off | Saves a file a second after you stop typing. Untitled tabs aren't saved to disk, but still come back when you reopen Stillpad |
+| Theme | Windows | Or Everforest, Solarized, Gruvbox, Catppuccin, Rosé Pine, Pink Candy, Hello Kathy, Nord, Dracula, Fairy Floss or Soft Era |
+| Mode | Match Windows | Or Light or Dark. Nord, Dracula and Fairy Floss are dark only; Soft Era is light only |
+| Text size | 15 | 8 to 40 |
+| Tab size | 4 | How wide a tab looks, 1 to 8 spaces |
+| Check for updates daily | Asked on first start | Only asks GitHub whether there's a newer version |
 
 ## Shortcuts
 
-| Keys | Does |
-|---|---|
-| Ctrl+N or Ctrl+T | New tab |
-| Ctrl+O | Open |
-| Ctrl+S | Save |
-| Ctrl+Shift+S | Save as |
-| Ctrl+F | Find |
-| F3, Shift+F3 | Next or previous match |
-| Ctrl+G | Go to line |
-| Ctrl+W | Close tab |
-| Ctrl+Tab, Ctrl+Shift+Tab | Next or previous tab |
-| Ctrl+Plus, Ctrl+Minus, Ctrl+scroll wheel | Bigger or smaller text |
-| Ctrl+0 | Text size back to 15 |
+| Windows and Linux | Mac | Does |
+|---|---|---|
+| Ctrl+N or Ctrl+T | Cmd+N or Cmd+T | New tab |
+| Ctrl+O | Cmd+O | Open |
+| Ctrl+S | Cmd+S | Save |
+| Ctrl+Shift+S | Cmd+Shift+S | Save as |
+| Ctrl+F | Cmd+F | Find |
+| F3, Shift+F3 | F3, Shift+F3 | Next or previous match |
+| Ctrl+G | Cmd+G | Go to line |
+| Ctrl+W | Cmd+W | Close tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Ctrl+Tab, Ctrl+Shift+Tab | Next or previous tab |
+| Scroll wheel over the tabs | Scroll over the tabs | Next or previous tab |
+| Ctrl+Plus, Ctrl+Minus | Cmd+Plus, Cmd+Minus | Bigger or smaller text |
+| Ctrl+scroll wheel | Cmd+scroll | Bigger or smaller text |
+| Ctrl+0 | Cmd+0 | Text size back to 15 |
 
 ## Get in touch
 

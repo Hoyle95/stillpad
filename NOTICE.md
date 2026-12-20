@@ -8,7 +8,7 @@ The name "Stillpad" and the Stillpad logo are not covered by that licence. Forks
 
 The fonts in `assets/fonts` (Selawik and Cascadia Mono) are Microsoft's, under the SIL Open Font License 1.1: see the licence files beside them.
 
-The colour themes use the colours of these projects, each under the MIT License:
+The colour themes are adapted from these projects, each under the MIT License:
 
 - [Solarized](https://github.com/altercation/solarized), copyright (c) 2011 Ethan Schoonover
 - [Gruvbox](https://github.com/morhetz/gruvbox), by morhetz
@@ -17,5 +17,10 @@ The colour themes use the colours of these projects, each under the MIT License:
 - [Everforest](https://github.com/sainnhe/everforest), copyright (c) 2019 sainnhe
 - [Nord](https://github.com/nordtheme/nord), copyright (c) 2016-present Sven Greb
 - [Dracula](https://github.com/dracula/dracula-theme), copyright (c) 2023 Dracula Theme
+- [Pink Candy](https://github.com/KubaP/vscode-pink-candy), copyright (c) 2022 KubaP
+- [Fairy Floss](https://github.com/sailorhg/fairyfloss), by Amy Wibowo (sailorhg)
+- [Soft Era](https://github.com/soft-aesthetic/soft-era-atom-syntax), copyright (c) 2018 Audrey Moon
+
+The Windows and Hello Kathy themes are Stillpad's own.
 
 The theme names belong to their makers. Stillpad isn't connected with or endorsed by them.
