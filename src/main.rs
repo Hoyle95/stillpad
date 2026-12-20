@@ -24,6 +24,7 @@ const MAX_TAB_SIZE: u32 = 8;
 const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 const AUTO_SAVE_DELAY: f64 = 1.0;
 const SESSION_DELAY: f64 = 2.0;
+const FIND_LIMIT: usize = 100_000;
 const GONE_CHECK: f64 = 5.0;
 const MESSAGE_KEY_DELAY: f64 = 0.5;
 const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -996,6 +997,17 @@ struct Stillpad {
     icon: Option<(usize, egui::TextureHandle)>,
     on_edge: bool,
     icons_set: bool,
+    find_open: bool,
+    find_text: String,
+    find_matches: Vec<(usize, usize)>,
+    find_index: Option<usize>,
+    find_anchor: usize,
+    find_last: (u64, String),
+    find_select: bool,
+    find_focus: bool,
+    find_select_all: bool,
+    find_cache: (u64, String, usize, u64),
+    editor_select: Option<(u64, usize, usize)>,
     gone_checked_at: f64,
     conflict_close: bool,
     message_since: Option<f64>,
@@ -1036,6 +1048,17 @@ impl Stillpad {
             icon: None,
             on_edge: false,
             icons_set: !cfg!(windows),
+            find_open: false,
+            find_text: String::new(),
+            find_matches: Vec::new(),
+            find_index: None,
+            find_anchor: 0,
+            find_last: (u64::MAX, String::new()),
+            find_select: false,
+            find_focus: false,
+            find_select_all: false,
+            find_cache: (u64::MAX, String::new(), 0, 0),
+            editor_select: None,
             gone_checked_at: f64::NEG_INFINITY,
             conflict_close: false,
             message_since: None,
@@ -1612,6 +1635,172 @@ impl Stillpad {
         self.focus_editor = true;
     }
 
+    fn editor_id(&self) -> egui::Id {
+        egui::Id::unique(("editor", self.docs[self.active].id))
+    }
+
+    fn open_find(&mut self, ctx: &egui::Context) {
+        let doc = &self.docs[self.active];
+        let range = egui::TextEdit::load_state(ctx, self.editor_id()).and_then(|s| s.cursor.char_range());
+        if let Some(range) = range {
+            let [start, end] = range.sorted_cursors();
+            self.find_anchor = start.index.0;
+            if end.index.0 > start.index.0 {
+                let picked: String = doc.text.chars().skip(start.index.0).take(end.index.0 - start.index.0).collect();
+                if !picked.contains('\n') {
+                    self.find_text = picked;
+                }
+            }
+        }
+        self.find_last = (u64::MAX, String::new());
+        self.find_open = true;
+        self.find_focus = true;
+        self.find_select_all = true;
+    }
+
+    fn close_find(&mut self) {
+        if let Some(&(start, end)) = self.find_index.and_then(|i| self.find_matches.get(i)) {
+            self.editor_select = Some((self.docs[self.active].id, start, end));
+        }
+        self.find_open = false;
+        self.focus_editor = true;
+    }
+
+    fn refresh_find(&mut self) {
+        let doc = &self.docs[self.active];
+        let cache = (doc.id, self.find_text.clone(), doc.text.len(), hash_bytes(doc.text.as_bytes()));
+        if self.find_cache != cache {
+            self.find_matches = find_matches(&doc.text, &self.find_text);
+            self.find_cache = cache;
+        }
+        let key = (doc.id, self.find_text.clone());
+        if self.find_last != key {
+            if self.find_last.0 != doc.id && self.find_last.0 != u64::MAX {
+                self.find_anchor = 0;
+            }
+            self.find_last = key;
+            self.find_index = if self.find_matches.is_empty() {
+                None
+            } else {
+                Some(self.find_matches.iter().position(|m| m.0 >= self.find_anchor).unwrap_or(0))
+            };
+            self.find_select = self.find_index.is_some();
+        } else if let Some(i) = self.find_index {
+            if i >= self.find_matches.len() {
+                self.find_index = if self.find_matches.is_empty() { None } else { Some(0) };
+            }
+        } else if !self.find_matches.is_empty() {
+            self.find_index = Some(0);
+        }
+    }
+
+    fn find_step(&mut self, ctx: &egui::Context, step: i64) {
+        if self.find_text.is_empty() {
+            self.open_find(ctx);
+            return;
+        }
+        if !self.find_open {
+            self.find_open = true;
+        }
+        self.refresh_find();
+        let n = self.find_matches.len() as i64;
+        if n == 0 {
+            return;
+        }
+        let i = match self.find_index {
+            Some(i) => (i as i64 + step).rem_euclid(n) as usize,
+            None => 0,
+        };
+        self.find_index = Some(i);
+        self.find_anchor = self.find_matches[i].0;
+        self.find_select = true;
+    }
+
+    fn find_bar(&mut self, ctx: &egui::Context) {
+        if !self.find_open || self.has_dialog() {
+            return;
+        }
+        self.refresh_find();
+        let p = palette(ctx.theme());
+        let field_id = egui::Id::unique("find-field");
+        if self.find_select_all && ctx.memory(|m| m.has_focus(field_id)) {
+            self.find_select_all = false;
+            let mut state = egui::TextEdit::load_state(ctx, field_id).unwrap_or_default();
+            let len = self.find_text.chars().count();
+            state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(len),
+            )));
+            state.store(ctx, field_id);
+        }
+        let count = match (self.find_index, self.find_matches.len(), self.find_text.is_empty()) {
+            (_, _, true) => String::new(),
+            (_, 0, false) => "No results".to_owned(),
+            (Some(i), n, false) if n >= FIND_LIMIT => format!("{} of {}+", i + 1, n),
+            (Some(i), n, false) => format!("{} of {}", i + 1, n),
+            (None, n, false) => format!("{n} found"),
+        };
+        let mut step = 0;
+        let mut close = false;
+        let focus = std::mem::take(&mut self.find_focus);
+        let text = &mut self.find_text;
+        egui::Area::new(egui::Id::unique("find-bar"))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-22.0, TAB_BAR_HEIGHT + 10.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(p.bar)
+                    .stroke(Stroke::new(1.0, p.outline))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(50) })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(text)
+                                    .id(field_id)
+                                    .hint_text("Find")
+                                    .desired_width(200.0)
+                                    .font(FontId::proportional(14.0)),
+                            );
+                            if focus {
+                                resp.request_focus();
+                                ui.ctx().request_repaint();
+                            }
+                            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                            if enter && (resp.lost_focus() || resp.has_focus()) {
+                                step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
+                                resp.request_focus();
+                            }
+                            let (label_rect, _) = ui.allocate_exact_size(Vec2::new(84.0, 26.0), Sense::hover());
+                            ui.painter().text(label_rect.center(), Align2::CENTER_CENTER, &count, FontId::proportional(12.0), p.text_dim);
+                            let up = icon_button(ui, "Previous (Shift+F3)");
+                            draw_chevron(ui.painter(), up.rect.center(), 4.5, true, p.text_dim);
+                            if up.clicked() {
+                                step = -1;
+                            }
+                            let down = icon_button(ui, "Next (F3)");
+                            draw_chevron(ui.painter(), down.rect.center(), 4.5, false, p.text_dim);
+                            if down.clicked() {
+                                step = 1;
+                            }
+                            let shut = icon_button(ui, "Close (Esc)");
+                            draw_cross(ui.painter(), shut.rect.center(), 4.5, p.text_dim);
+                            if shut.clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if step != 0 {
+            self.find_step(ctx, step);
+        }
+        if close {
+            self.close_find();
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let ctrl = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
         let ctrl_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
@@ -1639,6 +1828,17 @@ impl Stillpad {
         }
         if pressed(ctrl(Key::N)) || pressed(ctrl(Key::T)) {
             self.new_tab();
+        }
+        if pressed(ctrl(Key::F)) {
+            self.open_find(ctx);
+        }
+        if pressed(KeyboardShortcut::new(Modifiers::SHIFT, Key::F3)) {
+            self.find_step(ctx, -1);
+        } else if pressed(KeyboardShortcut::new(Modifiers::NONE, Key::F3)) {
+            self.find_step(ctx, 1);
+        }
+        if self.find_open && !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)) {
+            self.close_find();
         }
         if pressed(ctrl(Key::O)) {
             self.pending = Some(FileAction::Open);
@@ -1756,6 +1956,7 @@ impl Stillpad {
                     (MenuFile::Open, "Open…", format!("{key}+O")),
                     (MenuFile::Save, "Save", format!("{key}+S")),
                     (MenuFile::SaveAs, "Save as…", format!("{key}+Shift+S")),
+                    (MenuFile::Find, "Find…", format!("{key}+F")),
                 ];
                 for (action, label, shortcut) in items {
                     if menu_item(ui, label, &shortcut).clicked() {
@@ -1822,6 +2023,10 @@ impl Stillpad {
             }
             Some(MenuFile::SaveAs) => {
                 self.save(self.active, true, false);
+            }
+            Some(MenuFile::Find) => {
+                self.open_find(&ctx);
+                self.focus_editor = false;
             }
             None => {}
         }
@@ -2044,6 +2249,8 @@ impl Stillpad {
         let line_wrap = self.settings.line_wrap;
         let show_whitespace = self.settings.show_whitespace;
         let dialog = self.has_dialog();
+        let find_open = self.find_open;
+        let find_current = self.find_index.and_then(|i| self.find_matches.get(i).copied());
         let doc = &mut self.docs[self.active];
         let doc_id = doc.id;
         let id = egui::Id::unique(("editor", doc.id));
@@ -2094,7 +2301,64 @@ impl Stillpad {
                         .min_size(ui.available_size())
                         .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true });
                     edit = edit.layouter(&mut layouter);
+                    let jump = if find_open && std::mem::take(&mut self.find_select) { find_current } else { None };
+                    if let Some((start, end)) = jump {
+                        self.editor_select = Some((doc_id, start, end));
+                    }
+                    if let Some((select_doc, start, end)) = self.editor_select {
+                        if select_doc != doc_id {
+                            self.editor_select = None;
+                        } else if ui.memory(|m| m.has_focus(id)) {
+                            self.editor_select = None;
+                            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                            state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
+                                egui::text::CCursor::new(start),
+                                egui::text::CCursor::new(end),
+                            )));
+                            state.store(ui.ctx(), id);
+                        }
+                    }
+                    let under = ui.painter().add(egui::Shape::Noop);
                     let out = edit.show(ui);
+                    if find_open && !self.find_matches.is_empty() {
+                        let clip = ui.clip_rect();
+                        let matches = &self.find_matches;
+                        let mut shapes = Vec::new();
+                        let mut first = 0usize;
+                        let mut next = 0usize;
+                        for row in &out.galley.rows {
+                            let n = row.char_count_excluding_newline().0;
+                            let last = first + n;
+                            let rect = row.rect().translate(out.galley_pos.to_vec2());
+                            let visible = rect.bottom() >= clip.top() && rect.top() <= clip.bottom();
+                            while next < matches.len() && matches[next].1 <= first {
+                                next += 1;
+                            }
+                            let mut k = next;
+                            while k < matches.len() && matches[k].0 < last {
+                                let a = matches[k].0.max(first) - first;
+                                let b = matches[k].1.min(last) - first;
+                                let x0 = rect.left() + row.glyphs[a].pos.x;
+                                let x1 = if b < n {
+                                    rect.left() + row.glyphs[b].pos.x
+                                } else {
+                                    rect.left() + row.glyphs[b - 1].pos.x + row.glyphs[b - 1].advance_width
+                                };
+                                let hit = egui::Rect::from_x_y_ranges(x0..=x1, rect.y_range());
+                                let current = find_current == Some(matches[k]);
+                                if visible {
+                                    let fill = if current { p.accent.gamma_multiply(0.55) } else { p.accent.gamma_multiply(0.22) };
+                                    shapes.push(egui::Shape::rect_filled(hit, 2.0, fill));
+                                }
+                                if current && jump.is_some() {
+                                    ui.scroll_to_rect(hit.expand(24.0), Some(egui::Align::Center));
+                                }
+                                k += 1;
+                            }
+                            first = last + usize::from(row.ends_with_newline);
+                        }
+                        ui.painter().set(under, egui::Shape::Vec(shapes));
+                    }
                     if line_numbers {
                         let clip = ui.clip_rect();
                         ui.painter().rect_filled(
@@ -2450,6 +2714,8 @@ impl eframe::App for Stillpad {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.tab_bar(ui));
 
+        self.find_bar(&ctx);
+
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(palette(ctx.theme()).editor))
             .show(ui, |ui| self.editor(ui));
@@ -2480,6 +2746,50 @@ enum MenuFile {
     Open,
     Save,
     SaveAs,
+    Find,
+}
+
+fn fold_case(c: char) -> char {
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(l), None) => l,
+        _ => c,
+    }
+}
+
+fn find_matches(text: &str, needle: &str) -> Vec<(usize, usize)> {
+    let needle: Vec<char> = needle.chars().map(fold_case).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let hay: Vec<char> = text.chars().map(fold_case).collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= hay.len() && found.len() < FIND_LIMIT {
+        if hay[i..i + needle.len()] == needle[..] {
+            found.push((i, i + needle.len()));
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+fn draw_chevron(painter: &egui::Painter, c: egui::Pos2, r: f32, up: bool, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    let dy = if up { r / 2.0 } else { -r / 2.0 };
+    painter.line_segment([c + Vec2::new(-r, dy), c + Vec2::new(0.0, -dy)], s);
+    painter.line_segment([c + Vec2::new(0.0, -dy), c + Vec2::new(r, dy)], s);
+}
+
+fn icon_button(ui: &mut egui::Ui, hint: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 5.0, palette(ui.ctx().theme()).button_hover);
+    }
+    resp
 }
 
 fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str) -> egui::Response {
@@ -5639,6 +5949,103 @@ mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn finding_ignores_case_and_counts_characters() {
+        assert_eq!(find_matches("Héllo héllo HÉLLO", "héllo"), vec![(0, 5), (6, 11), (12, 17)]);
+        assert_eq!(find_matches("aaaa", "aa"), vec![(0, 2), (2, 4)]);
+        assert_eq!(find_matches("😀ab ab", "AB"), vec![(1, 3), (4, 6)]);
+        assert!(find_matches("anything", "").is_empty());
+        assert!(find_matches("short", "longer than it").is_empty());
+    }
+
+    fn selection_of(screen: &Screen, app: &Stillpad) -> Option<(usize, usize)> {
+        let state = egui::TextEdit::load_state(&screen.ctx, editor_of(app).unwrap())?;
+        let [a, b] = state.cursor.char_range()?.sorted_cursors();
+        Some((a.index.0, b.index.0))
+    }
+
+    #[test]
+    fn ctrl_f_finds_steps_through_matches_and_closes() {
+        let dir = sandbox("find");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one two one two").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        screen.press(&mut app, command(), Key::F);
+        assert!(app.find_open);
+        assert_eq!(screen.focus(), Some(egui::Id::unique("find-field")), "the find box should take the keyboard");
+        screen.show(&mut app, vec![egui::Event::Text("TWO".into())], Modifiers::NONE);
+        screen.settle(&mut app);
+        assert_eq!(app.find_matches, vec![(4, 7), (12, 15)]);
+        assert_eq!(app.find_index, Some(0), "the first match should be the current one");
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        screen.settle(&mut app);
+        assert_eq!(app.find_index, Some(1));
+        assert_eq!(screen.focus(), Some(egui::Id::unique("find-field")), "Enter should keep the keyboard in the find box");
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        screen.settle(&mut app);
+        assert_eq!(app.find_index, Some(0), "next after the last match goes back to the first");
+        screen.press(&mut app, Modifiers::SHIFT, Key::F3);
+        screen.settle(&mut app);
+        assert_eq!(app.find_index, Some(1));
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        screen.settle(&mut app);
+        assert!(!app.find_open, "Escape should close the find box");
+        assert_eq!(screen.focus(), editor_of(&app), "the keyboard goes back to the text");
+        assert_eq!(selection_of(&screen, &app), Some((12, 15)), "the match stays selected");
+        assert_eq!(texts(&app), vec!["one two one two"], "finding must never change the text");
+        assert!(!app.docs[0].dirty());
+    }
+
+    #[test]
+    fn find_keeps_up_with_edits_and_tab_changes() {
+        let dir = sandbox("find-edits");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "cat dog cat").unwrap();
+        std::fs::write(&b, "no pets here").unwrap();
+        let mut app = app(vec![a.clone(), b.clone()], true);
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        screen.press(&mut app, command(), Key::F);
+        screen.show(&mut app, vec![egui::Event::Text("cat".into())], Modifiers::NONE);
+        screen.settle(&mut app);
+        assert_eq!(app.find_matches.len(), 2);
+        app.docs[0].text = "cat dog cat cat".into();
+        screen.settle(&mut app);
+        assert_eq!(app.find_matches.len(), 3, "matches follow the text as it changes");
+        app.active = 1;
+        screen.settle(&mut app);
+        assert!(app.find_matches.is_empty(), "matches follow the tab being shown");
+        assert_eq!(app.find_index, None);
+        app.asking = Some(app.docs[1].id);
+        screen.settle(&mut app);
+        assert!(app.find_open, "a question hides the find box but doesn't close it");
+    }
+
+    #[test]
+    fn ctrl_f_starts_with_the_selected_text_and_says_when_nothing_is_found() {
+        let dir = sandbox("find-selected");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "alpha beta alpha").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        let id = editor_of(&app).unwrap();
+        let mut state = egui::TextEdit::load_state(&screen.ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(6), egui::text::CCursor::new(10))));
+        state.store(&screen.ctx, id);
+        screen.press(&mut app, command(), Key::F);
+        screen.settle(&mut app);
+        assert_eq!(app.find_text, "beta");
+        assert_eq!(app.find_index, Some(0));
+        screen.show(&mut app, vec![egui::Event::Text("x".into())], Modifiers::NONE);
+        screen.settle(&mut app);
+        assert_eq!(app.find_text, "x", "typing replaces the picked text, which starts selected");
+        assert!(app.find_matches.is_empty());
+        assert_eq!(app.find_index, None);
+        assert_eq!(texts(&app), vec!["alpha beta alpha"]);
+    }
+
     #[test]
     fn escape_leaves_the_keyboard_on_the_text() {
         let dir = sandbox("escape-keeps-focus");

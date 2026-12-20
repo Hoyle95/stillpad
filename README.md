@@ -19,6 +19,9 @@
 </p>
 </details>
 
+> [!WARNING]
+> Stillpad is in beta. Please don't use it yet for important documents, and keep a copy of anything you can't lose.
+
 ## Install
 
 ### Windows
@@ -70,12 +73,13 @@ On Mac and Linux, Stillpad tells you when there's an update and opens the downlo
 - Asks before saving over a file another program has changed
 - Asks before closing a tab with unsaved changes
 - Keeps each file's line endings
+- Find, with every match highlighted
 - Light and dark, following Windows or your choice
 - No title bar or status bar, and one small menu: just your text
 
 ## Settings
 
-Click the stones at the top left. The same menu also has New tab, Open, Save and Save as.
+Click the stones at the top left. The same menu also has New tab, Open, Save, Save as and Find.
 
 - **Line numbers**: off by default
 - **Line wrap**: on by default
@@ -97,6 +101,8 @@ Settings and open files are both remembered between sessions.
 | Ctrl+O | Open |
 | Ctrl+S | Save |
 | Ctrl+Shift+S | Save as |
+| Ctrl+F | Find |
+| F3, Shift+F3 | Next or previous match |
 | Ctrl+W | Close tab |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next or previous tab |
 | Ctrl+Plus, Ctrl+Minus | Bigger or smaller text |
