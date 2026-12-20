@@ -15,10 +15,17 @@ const TAB_MAX_WIDTH: f32 = 220.0;
 const EDITOR_FONT_SIZE: u32 = 15;
 const MIN_FONT_SIZE: u32 = 8;
 const MAX_FONT_SIZE: u32 = 40;
+const TAB_SIZE: u32 = 4;
+const MIN_TAB_SIZE: u32 = 1;
+const MAX_TAB_SIZE: u32 = 8;
 const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 
 fn main() -> eframe::Result {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--version" || a == "-v") {
+        print_to_console(&format!("{APP_NAME} {}{}", env!("CARGO_PKG_VERSION"), if PORTABLE { " (portable)" } else { "" }));
+        return Ok(());
+    }
     if args.first().is_some_and(|a| a == "--remove-old") {
         if let Some(old) = args.get(1) {
             let old = PathBuf::from(old);
@@ -56,10 +63,10 @@ fn main() -> eframe::Result {
         APP_NAME,
         options,
         Box::new(move |cc| {
-            setup_fonts(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             let app = Stillpad::new(files);
+            setup_fonts(&cc.egui_ctx, app.settings.tab_size);
             cc.egui_ctx.set_theme(app.settings.theme);
             Ok(Box::new(app))
         }),
@@ -102,16 +109,17 @@ fn palette(theme: Theme) -> Palette {
     }
 }
 
-fn setup_fonts(ctx: &egui::Context) {
+fn setup_fonts(ctx: &egui::Context, tab_size: u32) {
     let mut fonts = FontDefinitions::default();
     let bundled: [(&str, &'static [u8], FontFamily); 2] = [
         ("selawik", include_bytes!("../assets/fonts/Selawik-Regular.ttf"), FontFamily::Proportional),
         ("cascadia-mono", include_bytes!("../assets/fonts/CascadiaMono-SemiLight.ttf"), FontFamily::Monospace),
     ];
     for (name, bytes, family) in bundled {
+        let tweak = egui::FontTweak { tab_size: tab_size as f32, ..Default::default() };
         fonts
             .font_data
-            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes).tweak(tweak)));
         fonts.families.entry(family).or_default().insert(0, name.to_owned());
     }
     ctx.set_fonts(fonts);
@@ -536,6 +544,7 @@ impl Stillpad {
         let theme_open = &mut self.theme_open;
         let mut changed = false;
         let mut theme_changed = false;
+        let mut tab_changed = false;
         egui::Popup::menu(&icon_resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -562,6 +571,7 @@ impl Stillpad {
                 }
                 changed |= ui.checkbox(&mut settings.line_numbers, "Line numbers").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 changed |= ui.checkbox(&mut settings.line_wrap, "Line wrap").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                changed |= ui.checkbox(&mut settings.show_whitespace, "Show whitespace").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                 ui.separator();
                 let themes = [
                     (egui::ThemePreference::System, "Match Windows"),
@@ -602,36 +612,12 @@ impl Stillpad {
                         }
                     }
                 }
-                let (size_rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 28.0), egui::Sense::hover());
-                let text_color = ui.visuals().text_color();
-                let font = egui::TextStyle::Button.resolve(ui.style());
-                ui.painter().text(size_rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, "Text size", font.clone(), text_color);
-                let plus_rect = egui::Rect::from_center_size(size_rect.right_center() - egui::vec2(14.0, 0.0), egui::vec2(24.0, 24.0));
-                let minus_rect = plus_rect.translate(egui::vec2(-64.0, 0.0));
-                ui.painter().text(
-                    egui::pos2((plus_rect.center().x + minus_rect.center().x) / 2.0, size_rect.center().y),
-                    egui::Align2::CENTER_CENTER,
-                    format!("{}", settings.font_size),
-                    font,
-                    text_color,
-                );
-                for (rect, step) in [(minus_rect, -1), (plus_rect, 1)] {
-                    let next = settings.font_size as i32 + step;
-                    let allowed = (MIN_FONT_SIZE as i32..=MAX_FONT_SIZE as i32).contains(&next);
-                    let response = ui.interact(rect, ui.scope_id().with(("text_size", step)), egui::Sense::click());
-                    if allowed && response.hovered() {
-                        ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
-                    }
-                    let color = if allowed { text_color } else { text_color.gamma_multiply(0.3) };
-                    let stroke = Stroke::new(1.3, color);
-                    ui.painter().line_segment([rect.center() - egui::vec2(5.0, 0.0), rect.center() + egui::vec2(5.0, 0.0)], stroke);
-                    if step > 0 {
-                        ui.painter().line_segment([rect.center() - egui::vec2(0.0, 5.0), rect.center() + egui::vec2(0.0, 5.0)], stroke);
-                    }
-                    if allowed && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        settings.font_size = next as u32;
-                        changed = true;
-                    }
+                if stepper(ui, "Text size", &mut settings.font_size, MIN_FONT_SIZE, MAX_FONT_SIZE) {
+                    changed = true;
+                }
+                if stepper(ui, "Tab size", &mut settings.tab_size, MIN_TAB_SIZE, MAX_TAB_SIZE) {
+                    changed = true;
+                    tab_changed = true;
                 }
                 ui.separator();
                 changed |= ui.checkbox(&mut settings.update_check, "Check for updates daily").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
@@ -649,6 +635,9 @@ impl Stillpad {
         }
         if theme_changed {
             ctx.set_theme(self.settings.theme);
+        }
+        if tab_changed {
+            setup_fonts(&ctx, self.settings.tab_size);
         }
         if changed {
             if let Err(e) = self.settings.save() {
@@ -859,6 +848,7 @@ impl Stillpad {
         let p = palette(ui.ctx().theme());
         let line_numbers = self.settings.line_numbers;
         let line_wrap = self.settings.line_wrap;
+        let show_whitespace = self.settings.show_whitespace;
         let doc = &mut self.docs[self.active];
         let id = egui::Id::unique(("editor", doc.id));
         let font = FontId::monospace(self.settings.font_size as f32);
@@ -937,6 +927,34 @@ impl Stillpad {
                                 starts_line = true;
                             } else {
                                 starts_line = false;
+                            }
+                        }
+                    }
+                    if show_whitespace {
+                        let clip = ui.clip_rect();
+                        let mark = p.text_dim.gamma_multiply(0.45);
+                        for row in &out.galley.rows {
+                            let rect = row.rect().translate(out.galley_pos.to_vec2());
+                            if rect.bottom() < clip.top() || rect.top() > clip.bottom() {
+                                continue;
+                            }
+                            for glyph in &row.glyphs {
+                                let left = rect.left() + glyph.pos.x;
+                                let y = rect.center().y;
+                                match glyph.chr {
+                                    ' ' => {
+                                        ui.painter().circle_filled(egui::pos2(left + glyph.advance_width / 2.0, y), 1.3, mark);
+                                    }
+                                    '\t' => {
+                                        let start = left + 2.0;
+                                        let end = left + glyph.advance_width - 3.0;
+                                        let stroke = Stroke::new(1.0, mark);
+                                        ui.painter().line_segment([egui::pos2(start, y), egui::pos2(end, y)], stroke);
+                                        ui.painter().line_segment([egui::pos2(end - 3.5, y - 3.5), egui::pos2(end, y)], stroke);
+                                        ui.painter().line_segment([egui::pos2(end - 3.5, y + 3.5), egui::pos2(end, y)], stroke);
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -1193,6 +1211,25 @@ fn download_installer(tag: &str) -> Result<PathBuf, String> {
     }
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn AttachConsole(process: u32) -> i32;
+    fn GetStdHandle(which: u32) -> isize;
+}
+
+fn print_to_console(text: &str) {
+    use std::io::Write;
+    let out = unsafe { GetStdHandle(-11i32 as u32) };
+    if out != 0 && out != -1 {
+        let _ = writeln!(std::io::stdout(), "{text}");
+        return;
+    }
+    unsafe { AttachConsole(u32::MAX) };
+    if let Ok(mut console) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+        let _ = writeln!(console, "{text}");
+    }
+}
+
 fn swap_portable(download: &Path) -> std::io::Result<()> {
     let current = std::env::current_exe()?;
     let folder = current.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -1227,6 +1264,8 @@ struct Settings {
     latest_release: String,
     theme: egui::ThemePreference,
     font_size: u32,
+    show_whitespace: bool,
+    tab_size: u32,
 }
 
 impl Default for Settings {
@@ -1240,6 +1279,8 @@ impl Default for Settings {
             latest_release: String::new(),
             theme: egui::ThemePreference::System,
             font_size: EDITOR_FONT_SIZE,
+            show_whitespace: false,
+            tab_size: TAB_SIZE,
         }
     }
 }
@@ -1261,6 +1302,8 @@ impl Settings {
                 match key.trim() {
                     "line_numbers" => settings.line_numbers = on,
                     "line_wrap" => settings.line_wrap = on,
+                    "show_whitespace" => settings.show_whitespace = on,
+                    "tab_size" => settings.tab_size = value.parse().unwrap_or(TAB_SIZE).clamp(MIN_TAB_SIZE, MAX_TAB_SIZE),
                     "update_check" => settings.update_check = on,
                     "update_asked" => settings.update_asked = on,
                     "last_update_check" => settings.last_update_check = value.parse().unwrap_or(0),
@@ -1288,7 +1331,7 @@ impl Settings {
         std::fs::write(
             Self::path(),
             format!(
-                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\n",
+                "line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\ntab_size={}\n",
                 on_off(self.line_numbers),
                 on_off(self.line_wrap),
                 on_off(self.update_check),
@@ -1300,7 +1343,9 @@ impl Settings {
                     egui::ThemePreference::Dark => "dark",
                     egui::ThemePreference::System => "windows",
                 },
-                self.font_size
+                self.font_size,
+                on_off(self.show_whitespace),
+                self.tab_size
             ),
         )
     }
@@ -1397,6 +1442,42 @@ fn draw_cross(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
     let s = Stroke::new(1.3, color);
     painter.line_segment([c + Vec2::new(-r, -r), c + Vec2::new(r, r)], s);
     painter.line_segment([c + Vec2::new(-r, r), c + Vec2::new(r, -r)], s);
+}
+
+fn stepper(ui: &mut egui::Ui, label: &str, value: &mut u32, min: u32, max: u32) -> bool {
+    let mut changed = false;
+    let (row, _) = ui.allocate_exact_size(egui::vec2(210.0, 28.0), egui::Sense::hover());
+    let text_color = ui.visuals().text_color();
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    ui.painter().text(row.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), text_color);
+    let plus_rect = egui::Rect::from_center_size(row.right_center() - egui::vec2(14.0, 0.0), egui::vec2(24.0, 24.0));
+    let minus_rect = plus_rect.translate(egui::vec2(-64.0, 0.0));
+    ui.painter().text(
+        egui::pos2((plus_rect.center().x + minus_rect.center().x) / 2.0, row.center().y),
+        egui::Align2::CENTER_CENTER,
+        value.to_string(),
+        font,
+        text_color,
+    );
+    for (rect, step) in [(minus_rect, -1), (plus_rect, 1)] {
+        let next = *value as i64 + step;
+        let allowed = (min as i64..=max as i64).contains(&next);
+        let response = ui.interact(rect, ui.scope_id().with((label, step)), egui::Sense::click());
+        if allowed && response.hovered() {
+            ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        let color = if allowed { text_color } else { text_color.gamma_multiply(0.3) };
+        let stroke = Stroke::new(1.3, color);
+        ui.painter().line_segment([rect.center() - egui::vec2(5.0, 0.0), rect.center() + egui::vec2(5.0, 0.0)], stroke);
+        if step > 0 {
+            ui.painter().line_segment([rect.center() - egui::vec2(0.0, 5.0), rect.center() + egui::vec2(0.0, 5.0)], stroke);
+        }
+        if allowed && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            *value = next as u32;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn draw_plus(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
