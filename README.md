@@ -73,6 +73,7 @@ Click the stones at the top left. The same menu has New tab, Open, Save, Save as
 | Show whitespace | Off | Dots for spaces, arrows for tabs |
 | Status bar | Off | Line and column, words and characters, text size, line endings and encoding. Click the line and column to go to a line |
 | Auto save | Off | Saves a file a second after you stop typing. Untitled tabs aren't saved to disk, but still come back when you reopen Stillpad |
+| Last tab closes Stillpad | Off | Off: closing the last tab leaves a new blank one. On: closing the last tab closes Stillpad, and it opens empty next time |
 | Theme | Windows | Or Everforest, Solarized, Gruvbox, Catppuccin, Rosé Pine, Pink Candy, Hello Kathy, Nord, Dracula, Fairy Floss or Soft Era |
 | Mode | Match Windows | Or Light or Dark. Nord, Dracula and Fairy Floss are dark only; Soft Era is light only |
 | Text size | 15 | 8 to 40 |
