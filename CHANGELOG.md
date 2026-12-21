@@ -2,6 +2,20 @@
 
 ## Next
 
+- A new text area, written for Stillpad. It lays out only what is on screen, so files of hundreds of megabytes open in seconds and stay quick to scroll and type in. There is no size limit; a file too big for the free memory gets a message instead of a crash.
+- Undo now keeps each change, not a copy of the whole text, and joins quick typing into one step. Page Up and Page Down work.
+- The copy of unsaved tabs is written in the background, so a big unsaved file no longer pauses typing.
+- Stillpad starts more than twice as fast on Windows and uses far less memory: about 70 MB instead of 420 MB. On Windows and Linux it now draws with OpenGL, and goes back to the old way by itself on a PC where that doesn't work.
+- If something goes wrong inside Stillpad, it keeps your tabs, unsaved text included, and restarts. If that happens several times in a row, it opens empty and leaves the unsaved text in a folder it tells you about.
+- If another program empties a file you have open, Stillpad keeps the text and marks it unsaved, instead of showing an empty tab.
+- If Stillpad or the computer stops at the exact moment a file is being saved, Stillpad finishes that save the next time it starts, so the file never goes missing.
+- Letters typed just before closing the window are always kept, and letters and shortcuts pressed in quick succession always happen in the order you pressed them, even if the computer is busy.
+- Saving an ANSI file now asks first if its new text would read back as something else when opened again.
+- Unsaved text is kept every second instead of every two.
+- Saving a big file no longer needs several times its size in memory. A change too big for the free memory gets a message, and your text stays as it was.
+- Closing a tab straight after its file was deleted or moved now asks first, instead of closing without a question.
+- Tabs grow in when they open and shrink away when they close, and the other tabs slide to make room. Turned off if Windows' animation effects are off.
+- Closing the last tab now leaves a new blank tab, and Stillpad stays open. To have it close Stillpad as before, tick Last tab closes Stillpad in the stones menu.
 - When another program changes a file you have open, Stillpad shows the new version within a second, even while you're in another window. Tabs with unsaved changes are never replaced: saving them still asks first.
 - Stillpad opens where you left it, at the same size, and maximised if it was. If that place is no longer on a screen, it opens on the nearest one.
 - Fixed a crash when Find was open and you closed another tab with unsaved changes.

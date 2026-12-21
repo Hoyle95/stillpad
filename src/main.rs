@@ -24,7 +24,8 @@ const MIN_TAB_SIZE: u32 = 1;
 const MAX_TAB_SIZE: u32 = 8;
 const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 const AUTO_SAVE_DELAY: f64 = 1.0;
-const SESSION_DELAY: f64 = 2.0;
+const SESSION_DELAY: f64 = 1.0;
+const KEEP_RATE: f64 = 25_000_000.0;
 const FIND_LIMIT: usize = 100_000;
 const ZOOM_STEP: f32 = 0.2;
 const STATUS_HEIGHT: f32 = 26.0;
@@ -35,12 +36,15 @@ const FILE_CHECK: f64 = 1.0;
 const PLACE_DELAY: f64 = 1.0;
 const PLACE_RETRY: f64 = 30.0;
 const FILE_CHECK_MAX: f64 = 30.0;
-const RELOAD_LIMIT: u64 = 256 * 1024 * 1024;
 const STAMP_SLOT: i128 = 3_000_000_000;
 const MAX_WINDOW_SIZE: f32 = 16384.0;
 const MIN_WIDTH: f32 = 420.0;
 const MIN_HEIGHT: f32 = 260.0;
 const MESSAGE_KEY_DELAY: f64 = 0.5;
+const TAB_OPEN_TIME: f64 = 0.24;
+const TAB_RISE: f32 = 10.0;
+const TAB_CLOSE_TIME: f64 = 0.14;
+const BAR_DOUBLE_CLICK: f64 = 0.5;
 const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn main() -> eframe::Result {
@@ -93,31 +97,49 @@ fn main() -> eframe::Result {
     if let Some(p) = start.window.filter(|_| cfg!(windows)) {
         viewport = viewport.with_position(egui::pos2(p.x as f32, p.y as f32) / p.scale);
     }
-    let options = eframe::NativeOptions {
-        viewport: viewport
-            .with_title(APP_NAME)
-            .with_min_inner_size([MIN_WIDTH, MIN_HEIGHT])
-            .with_drag_and_drop(true)
-            .with_decorations(false)
-            .with_icon(Arc::new(if cfg!(windows) { egui::IconData::default() } else { app_icon() })),
-        ..Default::default()
+    let viewport = viewport
+        .with_title(APP_NAME)
+        .with_min_inner_size([MIN_WIDTH, MIN_HEIGHT])
+        .with_drag_and_drop(true)
+        .with_decorations(false)
+        .with_icon(Arc::new(if cfg!(windows) { egui::IconData::default() } else { app_icon() }));
+    let waiting = Arc::new(std::sync::Mutex::new(Some((server, files, incoming, notice))));
+    let run = |renderer: eframe::Renderer| {
+        let waiting = waiting.clone();
+        let options = eframe::NativeOptions { viewport: viewport.clone(), renderer, ..Default::default() };
+        eframe::run_native(
+            APP_NAME,
+            options,
+            Box::new(move |cc| {
+                let taken = waiting.lock().ok().and_then(|mut w| w.take());
+                let Some((server, files, incoming, notice)) = taken else { return Err("Stillpad has already started".into()) };
+                cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+                if let Some((listener, token)) = server {
+                    listen(listener, token, incoming.clone(), cc.egui_ctx.clone());
+                }
+                let app = Stillpad::new(files, use_session, incoming, notice);
+                app.settings.scheme.make_current();
+                setup_fonts(&cc.egui_ctx, app.settings.tab_size);
+                setup_style(&cc.egui_ctx);
+                cc.egui_ctx.set_theme(theme_preference(&app.settings));
+                Ok(Box::new(app))
+            }),
+        )
     };
-    eframe::run_native(
-        APP_NAME,
-        options,
-        Box::new(move |cc| {
-            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-            if let Some((listener, token)) = server {
-                listen(listener, token, incoming.clone(), cc.egui_ctx.clone());
-            }
-            let app = Stillpad::new(files, use_session, incoming, notice);
-            app.settings.scheme.make_current();
-            setup_fonts(&cc.egui_ctx, app.settings.tab_size);
-            setup_style(&cc.egui_ctx);
-            cc.egui_ctx.set_theme(theme_preference(&app.settings));
-            Ok(Box::new(app))
-        }),
-    )
+    let wanted = std::env::var("STILLPAD_RENDERER").unwrap_or_default();
+    let (first, second) = if wanted == "wgpu" || (wanted != "opengl" && cfg!(target_os = "macos")) {
+        (eframe::Renderer::Wgpu, eframe::Renderer::Glow)
+    } else {
+        (eframe::Renderer::Glow, eframe::Renderer::Wgpu)
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(first)));
+    let not_started = waiting.lock().is_ok_and(|w| w.is_some());
+    match result {
+        Ok(Ok(())) => Ok(()),
+        _ if not_started => run(second),
+        Ok(Err(e)) => Err(e),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 struct Palette {
@@ -543,9 +565,35 @@ fn cp1252_byte(c: char) -> Option<u8> {
 
 const NOT_TEXT: &str = "It doesn't look like a text file, so Stillpad didn't open it. Saving it from a text editor could damage it.";
 
-fn decode(bytes: &[u8]) -> Result<(String, Encoding), String> {
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8(rest.to_vec()).map(|t| (t, Encoding::Utf8Bom)).map_err(|_| NOT_TEXT.to_owned());
+fn too_big(len: u64) -> String {
+    format!("It is {} MB, and there isn't enough free memory to open it.", len.div_ceil(1024 * 1024))
+}
+
+fn read_all(path: &Path, len: Option<u64>) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = match len {
+        Some(len) => len,
+        None => file.metadata().map_err(|e| e.to_string())?.len(),
+    };
+    let want = usize::try_from(len).map_err(|_| too_big(len))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(want.saturating_add(1)).map_err(|_| too_big(len))?;
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn try_copy(s: &str) -> Option<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(s.len()).ok()?;
+    out.push_str(s);
+    Some(out)
+}
+
+fn decode(mut bytes: Vec<u8>) -> Result<(String, Encoding), String> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        bytes.drain(..3);
+        return String::from_utf8(bytes).map(|t| (t, Encoding::Utf8Bom)).map_err(|_| NOT_TEXT.to_owned());
     }
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         let le = bytes[0] == 0xFF;
@@ -562,20 +610,119 @@ fn decode(bytes: &[u8]) -> Result<(String, Encoding), String> {
     if bytes.contains(&0) {
         return Err(NOT_TEXT.to_owned());
     }
-    match std::str::from_utf8(bytes) {
-        Ok(t) => Ok((t.to_owned(), Encoding::Utf8)),
-        Err(_) => Ok((bytes.iter().map(|&b| cp1252_char(b)).collect(), Encoding::Ansi)),
+    match String::from_utf8(bytes) {
+        Ok(t) => Ok((t, Encoding::Utf8)),
+        Err(e) => Ok((e.as_bytes().iter().map(|&b| cp1252_char(b)).collect(), Encoding::Ansi)),
     }
 }
 
-fn encode(text: &str, encoding: Encoding) -> Option<Vec<u8>> {
-    Some(match encoding {
-        Encoding::Utf8 => text.as_bytes().to_vec(),
-        Encoding::Utf8Bom => [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
-        Encoding::Utf16Le => [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
-        Encoding::Utf16Be => [0xFE, 0xFF].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect(),
-        Encoding::Ansi => text.chars().map(cp1252_byte).collect::<Option<Vec<u8>>>()?,
-    })
+fn crlf_to_lf(text: String) -> String {
+    if !text.contains('\r') {
+        return text;
+    }
+    let mut bytes = text.into_bytes();
+    let mut w = 0;
+    for r in 0..bytes.len() {
+        if bytes[r] == b'\r' && bytes.get(r + 1) == Some(&b'\n') {
+            continue;
+        }
+        bytes[w] = bytes[r];
+        w += 1;
+    }
+    bytes.truncate(w);
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+trait Content {
+    fn feed(&self, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()>;
+}
+
+impl Content for [u8] {
+    fn feed(&self, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        sink(self)
+    }
+}
+
+impl<const N: usize> Content for [u8; N] {
+    fn feed(&self, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        sink(self)
+    }
+}
+
+const FEED_BYTES: usize = 256 * 1024;
+
+struct Body<'a> {
+    text: &'a str,
+    crlf: bool,
+    encoding: Encoding,
+}
+
+impl Body<'_> {
+    fn fits(&self) -> bool {
+        if self.encoding != Encoding::Ansi || self.text.is_ascii() {
+            return true;
+        }
+        let Some(bytes) = self.text.chars().map(cp1252_byte).collect::<Option<Vec<u8>>>() else { return false };
+        let marked = [&[0xEF, 0xBB, 0xBF][..], &[0xFF, 0xFE], &[0xFE, 0xFF]].iter().any(|m| bytes.starts_with(m));
+        !marked && std::str::from_utf8(&bytes).is_err()
+    }
+}
+
+impl Content for Body<'_> {
+    fn feed(&self, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        match self.encoding {
+            Encoding::Utf8Bom => sink(&[0xEF, 0xBB, 0xBF])?,
+            Encoding::Utf16Le => sink(&[0xFF, 0xFE])?,
+            Encoding::Utf16Be => sink(&[0xFE, 0xFF])?,
+            Encoding::Utf8 | Encoding::Ansi => {}
+        }
+        let plain = matches!(self.encoding, Encoding::Utf8 | Encoding::Utf8Bom);
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < self.text.len() {
+            let end = floor_boundary(self.text, at + FEED_BYTES);
+            let piece = &self.text[at..end];
+            at = end;
+            if plain && !self.crlf {
+                sink(piece.as_bytes())?;
+                continue;
+            }
+            out.clear();
+            if plain {
+                for part in piece.split_inclusive('\n') {
+                    match part.strip_suffix('\n') {
+                        Some(line) => {
+                            out.extend_from_slice(line.as_bytes());
+                            out.extend_from_slice(b"\r\n");
+                        }
+                        None => out.extend_from_slice(part.as_bytes()),
+                    }
+                }
+            } else {
+                for c in piece.chars() {
+                    if c == '\n' && self.crlf {
+                        self.push(&mut out, '\r')?;
+                    }
+                    self.push(&mut out, c)?;
+                }
+            }
+            sink(&out)?;
+        }
+        Ok(())
+    }
+}
+
+impl Body<'_> {
+    fn push(&self, out: &mut Vec<u8>, c: char) -> std::io::Result<()> {
+        let mut units = [0u16; 2];
+        match self.encoding {
+            Encoding::Utf16Le => c.encode_utf16(&mut units).iter().for_each(|u| out.extend_from_slice(&u.to_le_bytes())),
+            Encoding::Utf16Be => c.encode_utf16(&mut units).iter().for_each(|u| out.extend_from_slice(&u.to_be_bytes())),
+            Encoding::Ansi => out.push(cp1252_byte(c).ok_or_else(|| std::io::Error::other("a character doesn't fit the file's encoding"))?),
+            Encoding::Utf8 | Encoding::Utf8Bom => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+        Ok(())
+    }
 }
 
 type Stamp = (i128, u64);
@@ -703,11 +850,42 @@ fn owned_by_someone_else(_target: &Path, _tmp: &Path) -> bool {
     false
 }
 
-fn check_written(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn compare_written(target: &Path, content: &(impl Content + ?Sized)) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(target)?;
+    let mut buffer = vec![0u8; FEED_BYTES];
+    let mut same = true;
+    content.feed(&mut |bytes| {
+        for part in bytes.chunks(FEED_BYTES) {
+            if !same {
+                return Ok(());
+            }
+            let on_disk = &mut buffer[..part.len()];
+            match file.read_exact(on_disk) {
+                Ok(()) => same = on_disk == part,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => same = false,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })?;
+    if !same {
+        return Ok(false);
+    }
+    loop {
+        match file.read(&mut buffer[..1]) {
+            Ok(n) => return Ok(n == 0),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn check_written(target: &Path, content: &(impl Content + ?Sized)) -> std::io::Result<()> {
     let mut tries = 0;
-    let on_disk = loop {
-        match std::fs::read(target) {
-            Ok(b) => break b,
+    let same = loop {
+        match compare_written(target, content) {
+            Ok(same) => break same,
             Err(_) if tries < 5 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -715,7 +893,7 @@ fn check_written(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    if on_disk != bytes {
+    if !same {
         return Err(std::io::Error::other("the file on disk doesn't match what was saved"));
     }
     Ok(())
@@ -732,10 +910,10 @@ fn private_options() -> std::fs::OpenOptions {
     options
 }
 
-fn stage(file: std::fs::File, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn stage(file: std::fs::File, path: &Path, content: &(impl Content + ?Sized)) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = file;
-    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+    if let Err(e) = content.feed(&mut |bytes| file.write_all(bytes)).and_then(|_| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(path);
         return Err(e);
@@ -743,7 +921,7 @@ fn stage(file: std::fs::File, path: &Path, bytes: &[u8]) -> std::io::Result<()> 
     Ok(())
 }
 
-fn write_in_place_safely(target: &Path, bytes: &[u8], copy: Option<PathBuf>) -> std::io::Result<()> {
+fn write_in_place_safely(target: &Path, content: &(impl Content + ?Sized), copy: Option<PathBuf>) -> std::io::Result<()> {
     use std::io::Write;
     let copy = match copy {
         Some(c) => c,
@@ -753,7 +931,7 @@ fn write_in_place_safely(target: &Path, bytes: &[u8], copy: Option<PathBuf>) -> 
             static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let c = dir.join(format!("saving-{}-{n}.tmp", std::process::id()));
-            stage(private_options().open(&c)?, &c, bytes)?;
+            stage(private_options().open(&c)?, &c, content)?;
             c
         }
     };
@@ -771,10 +949,10 @@ fn write_in_place_safely(target: &Path, bytes: &[u8], copy: Option<PathBuf>) -> 
         }
         std::io::Error::other(format!("{e}. Your text is safe in {}", copy.display()))
     };
-    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(kept)?;
+    content.feed(&mut |bytes| file.write_all(bytes)).and_then(|_| file.sync_all()).map_err(kept)?;
     drop(file);
     sync_folder(target);
-    check_written(target, bytes).map_err(kept)?;
+    check_written(target, content).map_err(kept)?;
     let _ = std::fs::remove_file(&copy);
     if let Ok(mut left) = LEFT.lock() {
         left.retain(|(t, c)| {
@@ -789,10 +967,10 @@ fn write_in_place_safely(target: &Path, bytes: &[u8], copy: Option<PathBuf>) -> 
     Ok(())
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_file(path: &Path, content: &(impl Content + ?Sized)) -> std::io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if must_write_in_place(&target)? {
-        return write_in_place_safely(&target, bytes, None);
+        return write_in_place_safely(&target, content, None);
     }
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = target.with_file_name(format!(".{name}.stillpad-{}.tmp", std::process::id()));
@@ -803,23 +981,84 @@ fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     };
     let file = match created {
         Ok(f) => f,
-        Err(_) => return write_in_place_safely(&target, bytes, None),
+        Err(_) => return write_in_place_safely(&target, content, None),
     };
-    stage(file, &tmp, bytes)?;
+    stage(file, &tmp, content)?;
     if target.exists() && owned_by_someone_else(&target, &tmp) {
-        return write_in_place_safely(&target, bytes, Some(tmp));
+        return write_in_place_safely(&target, content, Some(tmp));
     }
-    if let Err(e) = replace_file(&target, &tmp) {
+    let note = note_swap(&target, &tmp);
+    let swapped = replace_file(&target, &tmp);
+    if let Some(note) = note.filter(|_| target.exists()) {
+        let _ = std::fs::remove_file(note);
+    }
+    if let Err(e) = swapped {
         if !target.exists() {
             if tmp.exists() {
                 return Err(std::io::Error::other(format!("{e}. Your text is safe in {}", tmp.display())));
             }
             return Err(e);
         }
-        return write_in_place_safely(&target, bytes, Some(tmp));
+        return write_in_place_safely(&target, content, Some(tmp));
     }
     sync_folder(&target);
-    check_written(&target, bytes)
+    check_written(&target, content)
+}
+
+const SWAP_NOTE: &str = "swap-";
+
+fn note_swap(target: &Path, tmp: &Path) -> Option<PathBuf> {
+    if !cfg!(windows) || !target.exists() {
+        return None;
+    }
+    let mut out = Vec::new();
+    push_field(&mut out, "target", &path_to_bytes(target));
+    push_field(&mut out, "new", &path_to_bytes(tmp));
+    push_field(&mut out, "end", b"");
+    let note = data_dir().join(format!("{SWAP_NOTE}{}", std::process::id()));
+    write_private(&note, &out).ok().map(|_| note)
+}
+
+fn read_swap(note: &Path) -> Option<(PathBuf, PathBuf)> {
+    let fields = read_fields(&std::fs::read(note).ok()?)?;
+    let [(a, target), (b, new), (c, _)] = &fields[..] else { return None };
+    (a == "target" && b == "new" && c == "end").then(|| (path_from_bytes(target), path_from_bytes(new)))
+}
+
+fn finish_swaps() {
+    let Ok(entries) = std::fs::read_dir(data_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.strip_prefix(SWAP_NOTE).is_some_and(|id| id.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let note = entry.path();
+        let Some((target, new)) = read_swap(&note) else { continue };
+        let missing = || matches!(target.try_exists(), Ok(false)) && new.exists();
+        if missing() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if missing() && std::fs::hard_link(&new, &target).or_else(|_| std::fs::rename(&new, &target)).is_ok() {
+                let _ = std::fs::remove_file(&new);
+                let _ = std::fs::remove_file(&note);
+            }
+            continue;
+        }
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= LEFTOVER_AGE);
+        if !old || !target.exists() {
+            continue;
+        }
+        if new.exists() && std::fs::create_dir_all(recovered_dir()).is_ok() {
+            let title = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let to = (1..1000).map(|n| recovered_dir().join(format!("interrupted save {n} of {title}"))).find(|p| !p.exists());
+            let Some(to) = to else { continue };
+            if std::fs::copy(&new, &to).is_err() {
+                let _ = std::fs::remove_file(&to);
+                continue;
+            }
+            let _ = std::fs::remove_file(&new);
+        }
+        let _ = std::fs::remove_file(&note);
+    }
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -903,17 +1142,59 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
     let mut h = std::hash::DefaultHasher::new();
-    bytes.hash(&mut h);
+    h.write(bytes);
     h.finish()
 }
 
+fn hash_content(content: &(impl Content + ?Sized)) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    let _ = content.feed(&mut |bytes| {
+        h.write(bytes);
+        Ok(())
+    });
+    h.finish()
+}
+
+fn digest(s: &str) -> (u64, u64) {
+    use std::hash::Hasher;
+    let salted = |salt: u64| {
+        let mut h = std::hash::DefaultHasher::new();
+        h.write_u64(salt);
+        h.write(s.as_bytes());
+        h.finish()
+    };
+    together(s.len(), || salted(1), || salted(2))
+}
+
+const TOGETHER_BYTES: usize = 1024 * 1024;
+
+fn together<A: Send, B: Send>(len: usize, a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    if len < TOGETHER_BYTES {
+        return (a(), b());
+    }
+    let waiting = std::sync::Mutex::new(Some(a));
+    let run = || waiting.lock().ok().and_then(|mut w| w.take()).map(|a| a());
+    std::thread::scope(|scope| {
+        let helper = std::thread::Builder::new().spawn_scoped(scope, run);
+        let b = b();
+        let a = match helper.map(|h| h.join()) {
+            Ok(Ok(a)) => a,
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(_) => run(),
+        };
+        (a.expect("the work runs once"), b)
+    })
+}
+
 fn read_disk(path: &Path, crlf: bool) -> Option<(String, Encoding, u64)> {
-    let bytes = std::fs::read(path).ok()?;
-    let (raw, encoding) = decode(&bytes).ok()?;
-    let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
-    Some((text, encoding, hash_bytes(&bytes)))
+    let bytes = read_all(path, None).ok()?;
+    let hash = hash_bytes(&bytes);
+    let (raw, encoding) = decode(bytes).ok()?;
+    let text = if crlf { crlf_to_lf(raw) } else { raw };
+    Some((text, encoding, hash))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -930,12 +1211,17 @@ enum WriteError {
 
 struct Doc {
     path: Option<PathBuf>,
-    text: String,
-    saved_text: String,
+    text: Text,
+    saved_text: Saved,
+    view: View,
+    undo: Undo,
+    same: std::cell::Cell<((u64, u64), bool)>,
     crlf: bool,
     encoding: Encoding,
     stamp: Option<Stamp>,
     gone: bool,
+    emptied: bool,
+    no_room: bool,
     disk_unknown: bool,
     disk_hash: Option<u64>,
     mixed_eol: bool,
@@ -948,12 +1234,17 @@ impl Doc {
     fn new(id: u64) -> Self {
         Self {
             path: None,
-            text: String::new(),
-            saved_text: String::new(),
+            text: Text::default(),
+            saved_text: Saved::default(),
+            view: View::new(),
+            undo: Undo::default(),
+            same: std::cell::Cell::new(((0, 0), false)),
             crlf: cfg!(windows),
             encoding: Encoding::Utf8,
             stamp: None,
             gone: false,
+            emptied: false,
+            no_room: false,
             disk_unknown: false,
             disk_hash: None,
             mixed_eol: false,
@@ -965,14 +1256,15 @@ impl Doc {
 
     fn open(path: &Path, id: u64) -> Result<Self, String> {
         let stamp = stamp_of(path);
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        Self::from_bytes(path, id, stamp, &bytes)
+        let bytes = read_all(path, stamp.map(|s| s.1))?;
+        let hash = hash_bytes(&bytes);
+        Self::from_bytes(path, id, stamp, bytes, hash)
     }
 
-    fn from_bytes(path: &Path, id: u64, stamp: Option<Stamp>, bytes: &[u8]) -> Result<Self, String> {
+    fn from_bytes(path: &Path, id: u64, stamp: Option<Stamp>, bytes: Vec<u8>, hash: u64) -> Result<Self, String> {
         let (raw, encoding) = decode(bytes)?;
-        let crlf_count = raw.matches("\r\n").count();
-        let lf_count = raw.matches('\n').count();
+        let crlf_count = raw.as_bytes().windows(2).filter(|w| w == b"\r\n").count();
+        let lf_count = raw.bytes().filter(|&b| b == b'\n').count();
         let crlf = if crlf_count > 0 {
             true
         } else if lf_count > 0 {
@@ -981,17 +1273,25 @@ impl Doc {
             cfg!(windows)
         };
         let mixed_eol = crlf_count > 0 && crlf_count != lf_count;
-        let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
+        let text = if crlf { crlf_to_lf(raw) } else { raw };
+        let (saved_text, counts) = together(text.len(), || Saved::from(text.as_str()), || Counts::of(&text));
+        let text = Text::counted(text, counts);
+        let same = std::cell::Cell::new(((text.version(), saved_text.version), true));
         Ok(Self {
             path: Some(path.to_owned()),
-            saved_text: text.clone(),
+            saved_text,
             text,
+            view: View::new(),
+            undo: Undo::default(),
+            same,
             crlf,
             encoding,
             stamp,
             gone: false,
+            emptied: false,
+            no_room: false,
             disk_unknown: false,
-            disk_hash: Some(hash_bytes(bytes)),
+            disk_hash: Some(hash),
             mixed_eol,
             unreadable_at: None,
             unsettled: stamp.is_some_and(just_written),
@@ -1008,7 +1308,128 @@ impl Doc {
     }
 
     fn dirty(&self) -> bool {
-        self.gone || self.text != self.saved_text
+        self.gone || self.emptied || self.edited()
+    }
+
+    fn edited(&self) -> bool {
+        if self.text.len() != self.saved_text.len {
+            return true;
+        }
+        let key = (self.text.version(), self.saved_text.version);
+        let (known, same) = self.same.get();
+        if known == key {
+            return !same;
+        }
+        let same = self.saved_text == self.text.as_str();
+        self.same.set((key, same));
+        !same
+    }
+
+    fn clamp_view(&mut self) {
+        let s = self.text.as_str();
+        let v = &mut self.view;
+        v.cursor = floor_boundary(s, v.cursor);
+        v.anchor = floor_boundary(s, v.anchor);
+        v.top = floor_boundary(s, v.top);
+        if v.ime.is_some_and(|(a, b, version)| version != self.text.version() || a > b || b > s.len()) {
+            v.ime = None;
+        }
+        if !v.dy.is_finite() {
+            v.dy = 0.0;
+        }
+        if !v.left.is_finite() {
+            v.left = 0.0;
+        }
+    }
+
+    fn edit(&mut self, range: std::ops::Range<usize>, with: &str, kind: EditKind, now: f64) -> bool {
+        let s = self.text.as_str();
+        let start = floor_boundary(s, range.start);
+        let end = floor_boundary(s, range.end).max(start);
+        if start == end && with.is_empty() {
+            return true;
+        }
+        if self.undo.version != self.text.version() {
+            self.undo.clear();
+        }
+        let before = (self.view.cursor, self.view.anchor);
+        let (Some(removed), Some(inserted)) = (try_copy(&s[start..end]), try_copy(with)) else {
+            self.no_room = true;
+            return false;
+        };
+        if !self.text.splice(start..end, with) {
+            self.no_room = true;
+            return false;
+        }
+        let after = start + with.len();
+        self.view.cursor = after;
+        self.view.anchor = after;
+        self.view.next_row = true;
+        self.view.h_pos = None;
+        self.view.want(Reveal::Near);
+        self.undo.push(Edit { at: start, removed, inserted, before, after: (after, after) }, kind, now);
+        self.undo.version = self.text.version();
+        true
+    }
+
+    fn undo_step(&mut self, redo: bool) -> bool {
+        self.drop_preedit();
+        if self.undo.version != self.text.version() {
+            self.undo.clear();
+            return false;
+        }
+        let group = if redo { self.undo.undone.pop() } else { self.undo.done.pop_back() };
+        let Some(group) = group else { return false };
+        let size = edit_size(&group);
+        let grows = group.iter().map(|e| if redo { e.inserted.len() } else { e.removed.len() }).sum();
+        if !self.text.make_room(grows) {
+            self.no_room = true;
+            if redo {
+                self.undo.undone.push(group);
+            } else {
+                self.undo.done.push_back(group);
+            }
+            return false;
+        }
+        if redo {
+            for e in &group {
+                self.text.splice(e.at..e.at + e.removed.len(), &e.inserted);
+            }
+            let (c, a) = group.last().map_or((0, 0), |e| e.after);
+            self.view.cursor = c;
+            self.view.anchor = a;
+            self.undo.bytes += size;
+            self.undo.done.push_back(group);
+        } else {
+            for e in group.iter().rev() {
+                self.text.splice(e.at..e.at + e.inserted.len(), &e.removed);
+            }
+            let (c, a) = group.first().map_or((0, 0), |e| e.before);
+            self.view.cursor = c;
+            self.view.anchor = a;
+            self.undo.bytes = self.undo.bytes.saturating_sub(size);
+            self.undo.undone.push(group);
+        }
+        self.undo.version = self.text.version();
+        self.undo.last = None;
+        self.clamp_view();
+        self.view.next_row = true;
+        self.view.h_pos = None;
+        self.view.want(Reveal::Near);
+        true
+    }
+
+    fn drop_preedit(&mut self) {
+        if let Some((a, b, version)) = self.view.ime.take() {
+            if version == self.text.version() && a <= b && b <= self.text.len() {
+                let keep = self.undo.version == self.text.version();
+                self.text.splice(a..b, "");
+                if keep {
+                    self.undo.version = self.text.version();
+                }
+                self.view.put(a, false);
+            }
+        }
     }
 
     fn is_blank(&self) -> bool {
@@ -1020,20 +1441,23 @@ impl Doc {
         if self.stamp.is_none() && !self.gone {
             return;
         }
-        let missing = std::fs::metadata(&p).map_or_else(|_| !p.exists(), |m| m.is_dir());
+        let meta = std::fs::metadata(&p);
+        let empty = meta.as_ref().is_ok_and(|m| m.is_file() && m.len() == 0);
+        let missing = meta.map_or_else(|_| !p.exists(), |m| m.is_dir());
         if !self.gone {
             self.gone = missing;
+            self.emptied = empty && !self.text.is_empty() && !self.edited();
             return;
         }
         if missing {
             return;
         }
         let Some((text, encoding, hash)) = read_disk(&p, self.crlf) else { return };
-        if text != self.text && text != self.saved_text {
+        if self.text != text && self.saved_text != text.as_str() {
             return;
         }
         self.gone = false;
-        self.saved_text = text;
+        self.saved_text = Saved::from(text.as_str());
         self.encoding = encoding;
         self.stamp = stamp_of(&p);
         self.unsettled = self.stamp.is_some_and(just_written);
@@ -1042,8 +1466,11 @@ impl Doc {
     }
 
     fn changed_on_disk(&mut self) -> bool {
-        let (Some(p), Some(stamp)) = (&self.path, self.stamp) else { return false };
+        let Some(p) = &self.path else { return false };
         let Some(now) = stamp_of(p) else { return false };
+        let Some(stamp) = self.stamp else {
+            return read_disk(p, self.crlf).is_none_or(|(text, _, _)| self.saved_text != text.as_str() && self.text != text);
+        };
         if now == stamp && !self.unsettled {
             return false;
         }
@@ -1056,7 +1483,7 @@ impl Doc {
                 Err(_) => return now != stamp,
             },
             None => match read_disk(p, self.crlf) {
-                Some((text, encoding, _)) => encoding == self.encoding && text == self.saved_text,
+                Some((text, encoding, _)) => encoding == self.encoding && self.saved_text == text.as_str(),
                 None => return now != stamp,
             },
         };
@@ -1069,26 +1496,43 @@ impl Doc {
 
     fn reload_if_changed(&mut self) -> bool {
         let Some(path) = self.path.clone() else { return false };
-        if self.dirty() || self.stamp.is_none() {
+        if self.gone || self.stamp.is_none() || self.edited() {
             return false;
         }
         let Some(now) = stamp_of(&path) else { return false };
+        if now.1 == 0 && !self.text.is_empty() {
+            self.emptied = true;
+            return false;
+        }
+        if Some(now) == self.stamp {
+            self.emptied = false;
+        }
         if Some(now) == self.unreadable_at || (Some(now) == self.stamp && !self.unsettled) {
             return false;
         }
-        if now.1 > RELOAD_LIMIT {
-            self.unreadable_at = Some(now);
-            return false;
-        }
-        let Ok(bytes) = std::fs::read(&path) else { return false };
-        if !self.disk_unknown && self.disk_hash == Some(hash_bytes(&bytes)) {
+        let bytes = match read_all(&path, Some(now.1)) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if e == too_big(now.1) {
+                    self.unreadable_at = Some(now);
+                }
+                return false;
+            }
+        };
+        let hash = hash_bytes(&bytes);
+        if !self.disk_unknown && self.disk_hash == Some(hash) {
             self.stamp = Some(now);
             self.unsettled = just_written(now);
+            self.emptied = false;
             return false;
         }
-        match Doc::from_bytes(&path, self.id, Some(now), &bytes) {
+        match Doc::from_bytes(&path, self.id, Some(now), bytes, hash) {
             Ok(fresh) => {
+                let view = self.view;
                 *self = fresh;
+                self.view = view;
+                self.view.ime = None;
+                self.clamp_view();
                 true
             }
             Err(_) => {
@@ -1099,21 +1543,25 @@ impl Doc {
     }
 
     fn write(&mut self, path: PathBuf, allow_utf8: bool) -> Result<(), WriteError> {
-        let text = if self.crlf { self.text.replace('\n', "\r\n") } else { self.text.clone() };
-        let (bytes, encoding) = match encode(&text, self.encoding) {
-            Some(bytes) => (bytes, self.encoding),
-            None if allow_utf8 => (text.into_bytes(), Encoding::Utf8),
-            None => return Err(WriteError::NeedsUtf8),
-        };
-        write_file(&path, &bytes).map_err(|e| WriteError::Failed(e.to_string()))?;
+        let mut body = Body { text: self.text.as_str(), crlf: self.crlf, encoding: self.encoding };
+        if !body.fits() {
+            if !allow_utf8 {
+                return Err(WriteError::NeedsUtf8);
+            }
+            body.encoding = Encoding::Utf8;
+        }
+        write_file(&path, &body).map_err(|e| WriteError::Failed(e.to_string()))?;
+        let encoding = body.encoding;
+        let (disk_hash, saved_text) = together(body.text.len(), || hash_content(&body), || Saved::from(body.text));
         self.encoding = encoding;
         self.stamp = stamp_of(&path);
         self.unsettled = self.stamp.is_some_and(just_written);
         self.path = Some(path);
-        self.saved_text = self.text.clone();
+        self.saved_text = saved_text;
         self.gone = false;
+        self.emptied = false;
         self.disk_unknown = false;
-        self.disk_hash = Some(hash_bytes(&bytes));
+        self.disk_hash = Some(disk_hash);
         self.mixed_eol = false;
         self.unreadable_at = None;
         Ok(())
@@ -1151,6 +1599,8 @@ struct Stillpad {
     pending: Option<FileAction>,
     use_session: bool,
     recovery_files: Vec<PathBuf>,
+    keeping: Option<(std::thread::JoinHandle<std::io::Result<Vec<PathBuf>>>, bool)>,
+    keep_bytes: usize,
     session_changed: bool,
     session_saved_at: f64,
     session_failed: bool,
@@ -1180,14 +1630,19 @@ struct Stillpad {
     zoom_acc: f32,
     tab_wheel: f32,
     tab_seen: u64,
-    count_key: (u64, usize, u64),
-    counts: (usize, usize),
-    place_key: (u64, usize, u64, usize),
-    place: (usize, usize),
+    tabs_before: Option<Vec<(u64, String)>>,
+    tab_born: std::collections::HashMap<u64, f64>,
+    tab_ghosts: Vec<TabGhost>,
+    bar_clicked_at: f64,
+    widest: (u64, usize),
+    place_key: (u64, usize, usize, usize),
+    place: (usize, usize, usize),
     editor_select: Option<(u64, usize, usize)>,
     files_checked_at: f64,
     conflict_close: bool,
     message_since: Option<f64>,
+    crashed: bool,
+    held: Vec<egui::Event>,
 }
 
 impl Stillpad {
@@ -1216,6 +1671,8 @@ impl Stillpad {
             pending: None,
             use_session,
             recovery_files: Vec::new(),
+            keeping: None,
+            keep_bytes: 0,
             session_changed: false,
             session_saved_at: f64::NEG_INFINITY,
             session_failed: false,
@@ -1245,19 +1702,25 @@ impl Stillpad {
             zoom_acc: 0.0,
             tab_wheel: 0.0,
             tab_seen: u64::MAX,
-            count_key: (u64::MAX, 0, 0),
-            counts: (0, 0),
-            place_key: (u64::MAX, 0, 0, 0),
-            place: (1, 1),
+            tabs_before: None,
+            tab_born: std::collections::HashMap::new(),
+            tab_ghosts: Vec::new(),
+            bar_clicked_at: f64::NEG_INFINITY,
+            widest: (0, 0),
+            place_key: (0, 0, 0, 0),
+            place: (1, 1, 0),
             editor_select: None,
             files_checked_at: f64::NEG_INFINITY,
             conflict_close: false,
             message_since: None,
+            crashed: false,
+            held: Vec::new(),
         };
         if let Some(n) = notice {
             app.say(n);
         }
         if use_session {
+            finish_swaps();
             tidy_leftovers();
         }
         if use_session && std::fs::read_dir(recovered_dir()).is_ok_and(|mut d| d.next().is_some()) {
@@ -1292,6 +1755,7 @@ impl Stillpad {
                 }
             }
         }
+        app.after_stops();
         for f in files {
             app.open_path(&f);
         }
@@ -1378,6 +1842,7 @@ impl Stillpad {
         match started {
             Ok(_) => {
                 self.save_place();
+                self.session_changed = false;
                 self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 exit_soon();
@@ -1432,6 +1897,7 @@ impl Stillpad {
     }
 
     fn keep_before_exit(&mut self) -> std::io::Result<()> {
+        self.finish_keeping(true);
         self.save_place();
         self.seal_incoming();
         self.mark_gone();
@@ -1439,17 +1905,77 @@ impl Stillpad {
     }
 
     fn keep_recovery(&mut self) -> std::io::Result<()> {
+        self.finish_keeping(true);
         let written = recover(&self.docs)?;
+        self.recovery_written(written);
+        Ok(())
+    }
+
+    fn recovery_written(&mut self, written: Vec<PathBuf>) {
         for old in &self.recovery_files {
             if !written.contains(old) {
                 let _ = std::fs::remove_file(old);
             }
         }
         self.recovery_files = written;
+    }
+
+    fn finish_keeping(&mut self, wait: bool) -> bool {
+        let Some((handle, session)) = self.keeping.take() else { return true };
+        if !wait && !handle.is_finished() {
+            self.keeping = Some((handle, session));
+            return false;
+        }
+        let result = handle.join().unwrap_or_else(|_| Err(std::io::Error::other("the copy stopped part way")));
+        match result {
+            Ok(written) => {
+                if !session {
+                    self.recovery_written(written);
+                }
+                self.session_failed = false;
+            }
+            Err(e) => self.keeping_failed(e),
+        }
+        true
+    }
+
+    fn keeping_failed(&mut self, e: std::io::Error) {
+        self.session_changed = true;
+        if !self.session_failed {
+            self.session_failed = true;
+            self.say(format!(
+                "Couldn't keep a copy of your open tabs, so unsaved text could be lost if Stillpad stops suddenly. It will keep trying.\n\n{e}"
+            ));
+        }
+    }
+
+    fn start_keeping(&mut self) -> std::io::Result<()> {
+        let session = self.use_session;
+        let job: Box<dyn FnOnce() -> std::io::Result<Vec<PathBuf>> + Send> = if session {
+            let bytes = session_bytes(&self.docs, self.active)?;
+            self.keep_bytes = bytes.len();
+            let path = session_path();
+            Box::new(move || write_session(&path, &bytes).map(|_| Vec::new()))
+        } else {
+            let copies = recovery_copies(&self.docs)?;
+            self.keep_bytes = copies.iter().map(|c| c.1.len()).sum();
+            Box::new(move || write_copies(&copies))
+        };
+        self.session_changed = false;
+        self.session_saved_at = self.now();
+        self.keeping = Some((std::thread::Builder::new().spawn(job)?, session));
+        if cfg!(test) {
+            self.finish_keeping(true);
+        }
         Ok(())
     }
 
+    fn keep_delay(&self) -> f64 {
+        SESSION_DELAY.max(self.keep_bytes as f64 / KEEP_RATE)
+    }
+
     fn clear_recovery(&mut self) {
+        self.finish_keeping(true);
         for old in self.recovery_files.drain(..) {
             let _ = std::fs::remove_file(old);
         }
@@ -1459,10 +1985,12 @@ impl Stillpad {
         if !self.session_changed || self.allow_close || self.quit {
             return;
         }
-        if self.use_session {
-            self.save_session_now();
-        } else if self.keep_recovery().is_ok() {
-            self.session_changed = false;
+        if !self.finish_keeping(false) {
+            return;
+        }
+        if let Err(e) = self.start_keeping() {
+            self.session_saved_at = self.now();
+            self.keeping_failed(e);
         }
     }
 
@@ -1470,39 +1998,34 @@ impl Stillpad {
         if !self.use_session || self.allow_close {
             return;
         }
-        if save_session(&self.docs, self.active).is_ok() {
-            self.session_changed = false;
-            self.session_failed = false;
-            self.session_saved_at = self.now();
-        }
+        self.session_changed = true;
+        self.session_saved_at = f64::NEG_INFINITY;
+        self.flush_session();
     }
 
     fn keep_session(&mut self, ctx: &egui::Context) {
-        if self.quit || self.allow_close || !self.session_changed {
+        if self.quit || self.allow_close {
+            return;
+        }
+        if !self.finish_keeping(false) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        }
+        if !self.session_changed {
             return;
         }
         let now = self.now();
-        let wait = SESSION_DELAY - (now - self.session_saved_at);
+        let wait = self.keep_delay() - (now - self.session_saved_at);
         if wait > 0.0 {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
             return;
         }
-        self.session_saved_at = now;
-        let kept = if self.use_session { save_session(&self.docs, self.active) } else { self.keep_recovery() };
-        match kept {
-            Ok(()) => {
-                self.session_changed = false;
-                self.session_failed = false;
-            }
-            Err(e) => {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(SESSION_DELAY));
-                if !self.session_failed {
-                    self.session_failed = true;
-                    self.say(format!(
-                        "Couldn't keep a copy of your open tabs, so unsaved text could be lost if Stillpad stops suddenly. It will keep trying.\n\n{e}"
-                    ));
-                }
-            }
+        if let Err(e) = self.start_keeping() {
+            self.session_saved_at = now;
+            self.keeping_failed(e);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(SESSION_DELAY));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
@@ -1543,11 +2066,11 @@ impl Stillpad {
     }
 
     fn mark_gone(&mut self) {
-        let before: Vec<bool> = self.docs.iter().map(|d| d.gone).collect();
+        let before: Vec<bool> = self.docs.iter().map(|d| d.gone || d.emptied).collect();
         for doc in &mut self.docs {
             doc.check_gone();
         }
-        if self.docs.iter().map(|d| d.gone).ne(before) {
+        if self.docs.iter().map(|d| d.gone || d.emptied).ne(before) {
             self.touch();
         }
     }
@@ -1566,9 +2089,10 @@ impl Stillpad {
         let mut gone = false;
         let mut reloaded = Vec::new();
         for doc in &mut self.docs {
-            if doc.gone || doc.dirty() {
+            if doc.gone || doc.edited() {
                 continue;
             }
+            let was_emptied = doc.emptied;
             doc.check_gone();
             let was_mixed = doc.mixed_eol;
             if doc.gone {
@@ -1576,6 +2100,7 @@ impl Stillpad {
             } else if doc.reload_if_changed() {
                 reloaded.push((doc.id, was_mixed));
             }
+            gone |= doc.emptied != was_emptied;
         }
         if gone {
             self.touch();
@@ -1585,15 +2110,10 @@ impl Stillpad {
         self.files_checked_at = now + took + (took * 9.0).min(FILE_CHECK_MAX - FILE_CHECK);
     }
 
-    fn after_reload(&mut self, ctx: &egui::Context, reloaded: Vec<(u64, bool)>) {
+    fn after_reload(&mut self, _ctx: &egui::Context, reloaded: Vec<(u64, bool)>) {
         for (id, was_mixed) in reloaded {
             self.edited_at.remove(&id);
             self.auto_paused.remove(&id);
-            let editor = egui::Id::unique(("editor", id));
-            if let Some(mut state) = egui::TextEdit::load_state(ctx, editor) {
-                state.clear_undoer();
-                state.store(ctx, editor);
-            }
             let Some(i) = self.index_of(id) else { continue };
             if self.docs[i].mixed_eol && !was_mixed {
                 let note = mixed_eol_note(&self.docs[i]);
@@ -1869,6 +2389,12 @@ impl Stillpad {
     }
 
     fn request_close_tab(&mut self, i: usize) {
+        if !self.docs[i].dirty() {
+            self.docs[i].check_gone();
+            if self.docs[i].dirty() {
+                self.touch();
+            }
+        }
         if self.docs[i].dirty() {
             self.active = i;
             self.asking = Some(self.docs[i].id);
@@ -1878,6 +2404,17 @@ impl Stillpad {
     }
 
     fn remove_tab(&mut self, i: usize) {
+        if self.docs.len() == 1 && !self.settings.close_with_last_tab {
+            let old = self.docs[i].id;
+            self.edited_at.remove(&old);
+            self.auto_paused.remove(&old);
+            let id = self.take_id();
+            self.docs[i] = Doc::new(id);
+            self.active = i;
+            self.touch();
+            self.focus_editor = true;
+            return;
+        }
         if self.docs.len() == 1 {
             let id = self.docs[i].id;
             self.seal_incoming();
@@ -1887,6 +2424,7 @@ impl Stillpad {
             };
             if self.docs.len() == 1 {
                 self.save_place();
+                self.finish_keeping(true);
                 if self.use_session {
                     let _ = std::fs::remove_file(session_path().with_extension("bak"));
                     let _ = std::fs::remove_file(session_path());
@@ -1910,21 +2448,14 @@ impl Stillpad {
         self.focus_editor = true;
     }
 
-    fn editor_id(&self) -> egui::Id {
-        egui::Id::unique(("editor", self.docs[self.active].id))
-    }
-
-    fn open_find(&mut self, ctx: &egui::Context) {
+    fn open_find(&mut self, _ctx: &egui::Context) {
         let doc = &self.docs[self.active];
-        let range = egui::TextEdit::load_state(ctx, self.editor_id()).and_then(|s| s.cursor.char_range());
-        if let Some(range) = range {
-            let [start, end] = range.sorted_cursors();
-            self.find_anchor = start.index.0;
-            if end.index.0 > start.index.0 {
-                let picked: String = doc.text.chars().skip(start.index.0).take(end.index.0 - start.index.0).collect();
-                if !picked.contains('\n') {
-                    self.find_text = picked;
-                }
+        let (start, end) = doc.view.range();
+        self.find_anchor = start;
+        if end > start && end - start <= 1000 {
+            let picked = &doc.text[start..end];
+            if !picked.contains('\n') {
+                self.find_text = picked.to_owned();
             }
         }
         self.find_last = (u64::MAX, String::new());
@@ -1945,7 +2476,7 @@ impl Stillpad {
     fn refresh_find(&mut self) {
         let doc = &self.docs[self.active];
         let case = self.settings.match_case;
-        let cache = (doc.id, self.find_text.clone(), case, doc.text.len(), hash_bytes(doc.text.as_bytes()));
+        let cache = (doc.id, self.find_text.clone(), case, doc.text.len(), doc.text.version());
         if self.find_cache != cache {
             self.find_matches = find_matches(&doc.text, &self.find_text, case);
             self.find_cache = cache;
@@ -2091,23 +2622,18 @@ impl Stillpad {
     }
 
     fn line_count(&self) -> usize {
-        self.docs[self.active].text.bytes().filter(|&b| b == b'\n').count() + 1
+        self.docs[self.active].text.line_count()
     }
 
-    fn cursor_of(&self, ctx: &egui::Context) -> (usize, usize, usize) {
-        let range = egui::TextEdit::load_state(ctx, self.editor_id()).and_then(|s| s.cursor.char_range());
-        match range {
-            Some(range) => {
-                let [a, b] = range.sorted_cursors();
-                (range.primary.index.0, a.index.0, b.index.0)
-            }
-            None => (0, 0, 0),
-        }
+    fn cursor_of(&self, _ctx: &egui::Context) -> (usize, usize, usize) {
+        let view = &self.docs[self.active].view;
+        let (a, b) = view.range();
+        (view.cursor, a, b)
     }
 
     fn open_goto(&mut self, ctx: &egui::Context) {
         let (at, _, _) = self.cursor_of(ctx);
-        let line = self.docs[self.active].text.chars().take(at).filter(|&c| c == '\n').count() + 1;
+        let line = self.docs[self.active].text.line_of(at) + 1;
         self.goto_text = line.to_string();
         self.find_open = false;
         self.goto_open = true;
@@ -2126,17 +2652,7 @@ impl Stillpad {
         };
         let line = wanted.clamp(1, self.line_count());
         let doc = &self.docs[self.active];
-        let mut at = 0;
-        let mut seen = 1;
-        for c in doc.text.chars() {
-            if seen == line {
-                break;
-            }
-            at += 1;
-            if c == '\n' {
-                seen += 1;
-            }
-        }
+        let at = doc.text.line_start(line - 1);
         self.editor_select = Some((doc.id, at, at));
         self.reveal = Some((doc.id, at));
         self.close_goto();
@@ -2214,30 +2730,17 @@ impl Stillpad {
         ui.painter().rect_filled(rect, 0.0, p.bar);
         let (at, start, end) = self.cursor_of(ui.ctx());
         let doc = &self.docs[self.active];
-        let hash = hash_bytes(doc.text.as_bytes());
-        let key = (doc.id, doc.text.len(), hash);
-        if self.count_key != key {
-            self.counts = (doc.text.split_whitespace().count(), doc.text.chars().count());
-            self.count_key = key;
-        }
-        let place_key = (doc.id, doc.text.len(), hash, at);
+        let version = doc.text.version();
+        let place_key = (version, at, start, end);
         if self.place_key != place_key {
-            let mut line = 1;
-            let mut col = 1;
-            for c in doc.text.chars().take(at) {
-                if c == '\n' {
-                    line += 1;
-                    col = 1;
-                } else {
-                    col += 1;
-                }
-            }
-            self.place = (line, col);
+            let line = doc.text.line_of(at);
+            let col = count_chars(&doc.text[doc.text.line_start(line)..at]) + 1;
+            let selected = if end > start { count_chars(&doc.text[start..end]) } else { 0 };
+            self.place = (line + 1, col, selected);
             self.place_key = place_key;
         }
-        let (line, col) = self.place;
-        let (words, chars) = self.counts;
-        let selected = end.saturating_sub(start);
+        let (line, col, selected) = self.place;
+        let (words, chars) = (doc.text.words, doc.text.chars);
         let font = FontId::proportional(12.0);
         let mut place = format!("Ln {}, Col {}", group_digits(line), group_digits(col));
         if selected > 0 {
@@ -2380,7 +2883,12 @@ impl Stillpad {
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
         let drag = ui.interact(rect, ui.scope_id().with("drag"), Sense::click_and_drag());
-        if drag.double_clicked() {
+        let bar_time = ctx.input(|i| i.time);
+        let twice_on_bar = drag.double_clicked() && bar_time - self.bar_clicked_at < BAR_DOUBLE_CLICK;
+        if drag.clicked() {
+            self.bar_clicked_at = if twice_on_bar { f64::NEG_INFINITY } else { bar_time };
+        }
+        if twice_on_bar {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
         } else if drag.drag_started() && !self.on_edge {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
@@ -2480,6 +2988,10 @@ impl Stillpad {
                     changed |= ui.checkbox(&mut settings.show_whitespace, "Show whitespace").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                     changed |= ui.checkbox(&mut settings.status_bar, "Status bar").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
                     changed |= ui.checkbox(&mut settings.auto_save, "Auto save").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                    changed |= ui
+                        .checkbox(&mut settings.close_with_last_tab, "Last tab closes Stillpad")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .changed();
                     ui.separator();
                     let schemes: Vec<(Scheme, &str)> = SCHEMES.iter().map(|(s, _, n)| (*s, *n)).collect();
                     if dropdown(ui, "Theme", scheme_open, &mut settings.scheme, &schemes, None) {
@@ -2574,8 +3086,6 @@ impl Stillpad {
             egui::pos2((rect.right() - buttons_w - drag_gap).max(rect.left() + icon_w + plus_w), rect.bottom()),
         );
         let available = (tabs_rect.width() - plus_w).max(0.0);
-        let n = self.docs.len() as f32;
-        let tab_w = (available / n - 2.0).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
         let tab_h = TAB_BAR_HEIGHT - 8.0;
 
         let mut switch_to = None;
@@ -2606,8 +3116,39 @@ impl Stillpad {
             }
         }
         let active_id = self.docs[self.active].id;
+
+        let now = ctx.input(|i| i.time);
+        let ids: Vec<u64> = self.docs.iter().map(|d| d.id).collect();
+        if let Some(before) = self.tabs_before.take() {
+            if animations_wanted() {
+                for (k, (id, name)) in before.iter().enumerate() {
+                    if !ids.contains(id) {
+                        let after = k.checked_sub(1).map(|j| before[j].0);
+                        self.tab_ghosts.push(TabGhost { id: *id, after, name: name.clone(), start: now });
+                    }
+                }
+                for id in &ids {
+                    if !before.iter().any(|(b, _)| b == id) {
+                        self.tab_born.insert(*id, now);
+                    }
+                }
+            }
+        }
+        self.tab_ghosts.retain(|g| now - g.start < TAB_CLOSE_TIME);
+        self.tab_born.retain(|id, born| now - *born < TAB_OPEN_TIME && ids.contains(id));
+        if !self.tab_ghosts.is_empty() || !self.tab_born.is_empty() {
+            ctx.request_repaint();
+        }
         let reveal_tab = self.tab_seen != active_id;
-        self.tab_seen = active_id;
+        if !self.tab_born.contains_key(&active_id) {
+            self.tab_seen = active_id;
+        }
+        let slots = tab_slots(&ids, &self.tab_ghosts);
+        let born_at = self.tab_born.clone();
+        let grown_of = |id: &u64| born_at.get(id).map_or(1.0, |born| ease_in_out((now - born) / TAB_OPEN_TIME));
+        let left_of = |g: &TabGhost| 1.0 - ease_out((now - g.start) / TAB_CLOSE_TIME);
+        let n = (ids.iter().map(grown_of).sum::<f32>() + self.tab_ghosts.iter().map(left_of).sum::<f32>()).max(1.0);
+        let tab_w = (available / n - 2.0).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
 
         let mut tabs_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs_rect));
         let ui = &mut tabs_ui;
@@ -2617,9 +3158,33 @@ impl Stillpad {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    for (i, doc) in self.docs.iter().enumerate() {
+                    for slot in &slots {
+                        let i = match *slot {
+                            TabSlot::Tab(i) => i,
+                            TabSlot::Ghost(g) => {
+                                let ghost = &self.tab_ghosts[g];
+                                let left = left_of(ghost);
+                                let (ghost_rect, _) = ui.allocate_exact_size(Vec2::new(tab_w * left, TAB_BAR_HEIGHT), Sense::hover());
+                                let painter = ui.painter().with_clip_rect(ghost_rect.intersect(ui.clip_rect()));
+                                let body = egui::Rect::from_min_max(egui::pos2(ghost_rect.left(), ghost_rect.bottom() - tab_h), ghost_rect.max);
+                                let font = FontId::proportional(13.0);
+                                let title = fit_text(ui, &ghost.name, &font, tab_w - 50.0);
+                                painter.text(
+                                    egui::pos2(body.left() + 12.0, body.center().y),
+                                    Align2::LEFT_CENTER,
+                                    title,
+                                    font,
+                                    p.text_dim.gamma_multiply(left),
+                                );
+                                continue;
+                            }
+                        };
+                        let doc = &self.docs[i];
                         let active = i == self.active;
-                        let (tab_rect, _) = ui.allocate_exact_size(Vec2::new(tab_w, TAB_BAR_HEIGHT), Sense::hover());
+                        let grown = grown_of(&doc.id);
+                        let (tab_rect, _) = ui.allocate_exact_size(Vec2::new(tab_w * grown, TAB_BAR_HEIGHT), Sense::hover());
+                        let clip = tab_rect.intersect(ui.clip_rect());
+                        let full = egui::Rect::from_min_size(tab_rect.min, Vec2::new(tab_w, TAB_BAR_HEIGHT));
                         let resp = ui.interact(tab_rect, ui.scope_id().with(("tab", doc.id)), Sense::click_and_drag());
                         tab_rects.push(tab_rect);
                         if active && reveal_tab {
@@ -2636,8 +3201,9 @@ impl Stillpad {
                         let body = egui::Rect::from_min_max(
                             egui::pos2(tab_rect.left(), tab_rect.bottom() - tab_h),
                             tab_rect.max,
-                        );
-                        let painter = ui.painter();
+                        )
+                        .translate(Vec2::new(0.0, (1.0 - grown) * TAB_RISE));
+                        let painter = ui.painter().with_clip_rect(clip);
                         if active {
                             painter.rect_filled(
                                 body,
@@ -2649,7 +3215,7 @@ impl Stillpad {
                         }
 
                         let close_rect = egui::Rect::from_center_size(
-                            egui::pos2(body.right() - 18.0, body.center().y),
+                            egui::pos2(full.right() - 18.0, body.center().y),
                             Vec2::splat(22.0),
                         );
                         let close_resp = ui.interact(
@@ -2658,25 +3224,27 @@ impl Stillpad {
                             Sense::click(),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let close_drawn = close_rect.right() <= tab_rect.right();
                         let show_close = active || resp.hovered() || close_resp.hovered();
                         if close_resp.hovered() {
-                            ui.painter().rect_filled(close_rect, 4.0, p.button_hover);
+                            painter.rect_filled(close_rect, 4.0, p.button_hover);
                         }
+                        let fade = |c: Color32| c.gamma_multiply(grown * grown);
                         if show_close && !(doc.dirty() && !close_resp.hovered()) {
-                            draw_cross(ui.painter(), close_rect.center(), 4.5, p.text_dim);
+                            draw_cross(&painter, close_rect.center(), 4.5, fade(p.text_dim));
                         } else if doc.dirty() {
-                            ui.painter().circle_filled(close_rect.center(), 3.5, p.text_dim);
+                            painter.circle_filled(close_rect.center(), 3.5, fade(p.text_dim));
                         }
 
                         let font = FontId::proportional(13.0);
                         let max_w = close_rect.left() - body.left() - 14.0;
                         let title = fit_text(ui, &doc.name(), &font, max_w);
-                        ui.painter().text(
+                        painter.text(
                             egui::pos2(body.left() + 12.0, body.center().y),
                             Align2::LEFT_CENTER,
                             title,
                             font,
-                            if active { p.text } else { p.text_dim },
+                            fade(if active { p.text } else { p.text_dim }),
                         );
 
                         let resp = resp.on_hover_text(
@@ -2685,7 +3253,7 @@ impl Stillpad {
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_else(|| doc.name()),
                         );
-                        if close_resp.clicked() || resp.middle_clicked() {
+                        if (close_resp.clicked() && close_drawn) || resp.middle_clicked() {
                             close = Some(i);
                         } else if resp.clicked() || resp.is_pointer_button_down_on() {
                             switch_to = Some(i);
@@ -2709,6 +3277,8 @@ impl Stillpad {
                 });
             });
 
+        self.tabs_before = Some(self.docs.iter().map(|d| (d.id, d.name())).collect());
+        let close = close.map(|i| self.docs[i].id);
         if let Some(i) = switch_to {
             if self.active != i {
                 self.active = i;
@@ -2728,7 +3298,7 @@ impl Stillpad {
                 self.session_changed = true;
             }
         }
-        if let Some(i) = close {
+        if let Some(i) = close.and_then(|id| self.index_of(id)) {
             self.request_close_tab(i);
         }
     }
@@ -2817,201 +3387,297 @@ impl Stillpad {
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) {
-        let p = palette(ui.ctx().theme());
+        let ctx = ui.ctx().clone();
+        let p = palette(ctx.theme());
         let line_numbers = self.settings.line_numbers;
         let line_wrap = self.settings.line_wrap;
         let show_whitespace = self.settings.show_whitespace;
+        let tab_size = self.settings.tab_size as usize;
         let dialog = self.has_dialog();
         let find_open = self.find_open;
         let find_current = self.find_index.and_then(|i| self.find_matches.get(i).copied());
-        let doc = &mut self.docs[self.active];
-        let doc_id = doc.id;
-        let id = egui::Id::unique(("editor", doc.id));
+        let now = ctx.input(|i| i.time);
         let font = FontId::monospace(self.settings.font_size as f32);
-        let layout_font = font.clone();
-        let mut layouter = move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-            let row = ui.painter().layout_no_wrap("0".into(), layout_font.clone(), p.text).size().y;
-            let mut job = egui::text::LayoutJob::simple(
-                buf.as_str().to_owned(),
-                layout_font.clone(),
-                p.text,
-                if line_wrap { wrap_width } else { f32::INFINITY },
-            );
-            for section in &mut job.sections {
-                section.format.line_height = Some(row + 2.0);
-            }
-            ui.painter().layout_job(job)
+        let zero = ui.painter().layout_no_wrap("0".into(), font.clone(), p.text).size();
+        let area = ui.max_rect();
+        let gutter_w = if line_numbers { ICON_SLOT + window_edge(&ctx) } else { 0.0 };
+        let gutter = egui::Rect::from_min_max(area.min, egui::pos2(area.left() + gutter_w, area.bottom()));
+        let text_rect = egui::Rect::from_min_max(egui::pos2(gutter.right(), area.top()), area.max);
+        let pad_left = if line_numbers { 12.0 } else { 16.0 };
+        let view_h = text_rect.height().max(zero.y);
+        let view_w = (text_rect.width() - pad_left - RIGHT_PAD).max(zero.x * 4.0);
+        let lay = Lay { font: font.clone(), color: p.text, line_h: zero.y + 2.0, char_w: zero.x, wrap: if line_wrap { view_w } else { f32::INFINITY } };
+        let active = self.active;
+        let doc_id = self.docs[active].id;
+        let id = egui::Id::unique(("editor", doc_id));
+
+        let jump = if find_open && std::mem::take(&mut self.find_select) { find_current } else { None };
+        let select = match (jump, self.editor_select.take()) {
+            (Some((a, b)), _) => Some((a, b, Reveal::Center)),
+            (None, Some((d, a, b))) if d == doc_id => Some((a, b, Reveal::Near)),
+            _ => None,
         };
-        egui::ScrollArea::new([!line_wrap, true])
-            .id_salt(("scroll", doc.id))
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                let gutter_w = if line_numbers { ICON_SLOT + window_edge(ui.ctx()) } else { 0.0 };
-                let number_font = {
-                    let lines = doc.text.bytes().filter(|&b| b == b'\n').count() + 1;
-                    let digits = lines.to_string().len() as f32;
-                    let digit_w = ui.painter().layout_no_wrap("0".into(), font.clone(), p.text).size().x;
-                    let room = ICON_SLOT - 9.0;
-                    let scale = (room / (digits * digit_w)).min(1.0);
-                    egui::FontId::new(font.size * scale, font.family.clone())
-                };
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let (gutter, _) =
-                        ui.allocate_exact_size(Vec2::new(gutter_w, ui.available_height()), Sense::hover());
-                    let left = if line_numbers { 12 } else { 16 };
-                    let mut edit = egui::TextEdit::multiline(&mut doc.text)
-                        .id(id)
-                        .interactive(!dialog)
-                        .font(font.clone())
-                        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                            left,
-                            right: 16,
-                            top: 12,
-                            bottom: 12,
-                        }))
-                        .desired_width(f32::INFINITY)
-                        .min_size(ui.available_size())
-                        .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true });
-                    edit = edit.layouter(&mut layouter);
-                    let jump = if find_open && std::mem::take(&mut self.find_select) { find_current } else { None };
-                    if let Some((start, end)) = jump {
-                        self.editor_select = Some((doc_id, start, end));
+        let centre = matches!(self.reveal.take(), Some((d, _)) if d == doc_id);
+        let want_focus = self.focus_editor && !dialog;
+        if want_focus {
+            self.focus_editor = false;
+        }
+        let widest = if line_wrap {
+            0
+        } else {
+            let version = self.docs[active].text.version();
+            if self.widest.0 != version {
+                self.widest = (version, self.docs[active].text.longest_line());
+            }
+            self.widest.1
+        };
+        let doc = &mut self.docs[active];
+        doc.clamp_view();
+        if let Some((a, b, how)) = select {
+            doc.view.anchor = floor_boundary(&doc.text, a);
+            doc.view.cursor = floor_boundary(&doc.text, b);
+            doc.view.next_row = false;
+            doc.view.h_pos = None;
+            doc.view.want(how);
+        }
+        if centre {
+            doc.view.want(Reveal::Center);
+        }
+
+        let focused = ctx.memory(|m| m.has_focus(id));
+        let resp = ui.interact(area, id, if dialog { Sense::hover() } else { Sense::click_and_drag() });
+        settle(ui, &lay, &doc.text, &mut doc.view, view_h);
+        let mut shown = visible(ui, &lay, &doc.text, &doc.view, view_h);
+        let version = doc.text.version();
+        let origin_x = text_rect.left() + pad_left;
+
+        if !dialog {
+            if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Text);
+            }
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let rel = pos - egui::pos2(origin_x - doc.view.left, text_rect.top());
+                let (at, next_row) = byte_at(&doc.text, &shown, rel);
+                let shift = ctx.input(|i| i.modifiers.shift);
+                let primary = ctx.input(|i| i.pointer.primary_pressed());
+                if resp.triple_clicked() && !shift {
+                    let line = doc.text.line_of(at);
+                    let end = (doc.text.line_end(line) + 1).min(doc.text.len());
+                    doc.view.anchor = doc.text.line_start(line);
+                    doc.view.cursor = end;
+                    doc.view.next_row = false;
+                } else if resp.double_clicked() && !shift {
+                    let (a, b) = word_at(&doc.text, at);
+                    doc.view.anchor = a;
+                    doc.view.cursor = b;
+                    doc.view.next_row = false;
+                } else if primary && resp.hovered() {
+                    doc.drop_preedit();
+                    doc.view.put(at, shift);
+                    doc.view.next_row = next_row;
+                    ctx.memory_mut(|m| {
+                        m.request_focus(id);
+                        m.interrupt_ime();
+                    });
+                } else if resp.dragged_by(egui::PointerButton::Primary) {
+                    doc.view.cursor = at;
+                    doc.view.next_row = next_row;
+                    let above = text_rect.top() - pos.y;
+                    let below = pos.y - text_rect.bottom();
+                    if above > 0.0 {
+                        doc.view.dy -= (above * 0.3).clamp(2.0, 60.0);
+                    } else if below > 0.0 {
+                        doc.view.dy += (below * 0.3).clamp(2.0, 60.0);
                     }
-                    if let Some((select_doc, start, end)) = self.editor_select {
-                        if select_doc != doc_id {
-                            self.editor_select = None;
-                        } else if ui.memory(|m| m.has_focus(id)) {
-                            self.editor_select = None;
-                            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-                            state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
-                                egui::text::CCursor::new(start),
-                                egui::text::CCursor::new(end),
-                            )));
-                            state.store(ui.ctx(), id);
+                    if !line_wrap {
+                        let left = origin_x - pos.x;
+                        let right = pos.x - text_rect.right();
+                        if left > 0.0 {
+                            doc.view.left = (doc.view.left - (left * 0.3).clamp(2.0, 60.0)).max(0.0);
+                        } else if right > 0.0 {
+                            doc.view.left += (right * 0.3).clamp(2.0, 60.0);
                         }
                     }
-                    let under = ui.painter().add(egui::Shape::Noop);
-                    let out = edit.show(ui);
-                    if let Some((reveal_doc, at)) = self.reveal.take() {
-                        if reveal_doc == doc_id {
-                            let spot = out.galley.pos_from_cursor(egui::text::CCursor::new(at)).translate(out.galley_pos.to_vec2());
-                            ui.scroll_to_rect(spot.expand(40.0), Some(egui::Align::Center));
+                    if above > 0.0 || below > 0.0 || (!line_wrap && (pos.x < origin_x || pos.x > text_rect.right())) {
+                        ctx.request_repaint();
+                    }
+                }
+                doc.view.h_pos = None;
+                doc.view.touched = now;
+                doc.undo.last = None;
+            }
+            if ui.rect_contains_pointer(area) {
+                let d = ctx.input(|i| i.smooth_scroll_delta);
+                if d != Vec2::ZERO {
+                    doc.view.dy -= d.y;
+                    if !line_wrap {
+                        doc.view.left -= d.x;
+                    }
+                }
+            }
+        }
+
+        if focused && !dialog {
+            let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+            ctx.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+            let events = ctx.input(|i| i.filtered_events(&filter));
+            for event in &events {
+                editor_event(ui, &lay, doc, event, now, tab_size, view_h);
+            }
+            if !events.is_empty() {
+                doc.view.touched = now;
+            }
+        }
+        if want_focus {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        reveal_cursor(ui, &lay, &doc.text, &mut doc.view, view_h, view_w);
+
+        let content_w = if line_wrap {
+            0.0
+        } else {
+            let seen = shown.iter().map(|(_, g, _)| g.size().x).fold(0.0, f32::max);
+            (widest as f32 * lay.char_w).max(seen) + RIGHT_PAD
+        };
+        doc.view.left = if line_wrap { 0.0 } else { doc.view.left.clamp(0.0, (content_w - view_w).max(0.0)) };
+        if !doc.view.left.is_finite() {
+            doc.view.left = 0.0;
+        }
+        settle(ui, &lay, &doc.text, &mut doc.view, view_h);
+        shown = visible(ui, &lay, &doc.text, &doc.view, view_h);
+
+        let fits = shown.first().is_some_and(|f| doc.text.prev_block(f.0).is_none() && f.2 >= 0.0)
+            && shown.last().is_some_and(|l| doc.text.next_block(l.0).is_none() && l.2 + lay.block(ui, &doc.text, l.0).1 <= view_h);
+        let wide = !line_wrap && content_w > view_w + 0.5;
+        let bar_h = if wide { BAR_WIDE + 4.0 } else { 0.0 };
+        if !fits {
+            let len = doc.text.len().max(1) as f64;
+            let seen = shown.last().map_or(0, |l| l.0.end).saturating_sub(doc.view.top).max(1) as f64;
+            let max_top = (len - seen).max(1.0);
+            let track = egui::Rect::from_min_max(
+                egui::pos2(text_rect.right() - BAR_WIDE - 3.0, text_rect.top() + 3.0),
+                egui::pos2(text_rect.right() - 3.0, text_rect.bottom() - 3.0 - bar_h),
+            );
+            let thumb = (track.height() * (seen / len) as f32).clamp(BAR_MIN.min(track.height()), track.height());
+            let at = (doc.view.top as f64 / max_top).clamp(0.0, 1.0) as f32;
+            let mut grab = doc.view.bar_grab;
+            if let Some(f) = scroll_bar(ui, id.with("vbar"), track, track.height(), thumb, at, &mut grab, &p, true) {
+                let byte = (f as f64 * max_top).round() as usize;
+                let b = doc.text.block_at(byte.min(doc.text.len()));
+                doc.view.top = if f >= 1.0 { doc.text.len() } else { b.start };
+                doc.view.dy = if b.start == 0 { -TOP_PAD } else { 0.0 };
+                settle(ui, &lay, &doc.text, &mut doc.view, view_h);
+                shown = visible(ui, &lay, &doc.text, &doc.view, view_h);
+            }
+            doc.view.bar_grab = grab;
+        }
+        if wide {
+            let track = egui::Rect::from_min_max(
+                egui::pos2(origin_x, text_rect.bottom() - BAR_WIDE - 3.0),
+                egui::pos2(text_rect.right() - 3.0 - if fits { 0.0 } else { BAR_WIDE + 4.0 }, text_rect.bottom() - 3.0),
+            );
+            let span = (content_w - view_w).max(1.0);
+            let thumb = (track.width() * view_w / content_w).clamp(BAR_MIN.min(track.width()), track.width());
+            let mut grab = doc.view.hbar_grab;
+            if let Some(f) = scroll_bar(ui, id.with("hbar"), track, track.width(), thumb, (doc.view.left / span).clamp(0.0, 1.0), &mut grab, &p, false) {
+                doc.view.left = f * span;
+            }
+            doc.view.hbar_grab = grab;
+        }
+
+        if line_numbers {
+            ui.painter().rect_filled(gutter, 0.0, p.bar);
+        }
+        let painter = ui.painter_at(text_rect);
+        let numbers = ui.painter_at(gutter);
+        let digits = doc.text.line_count().to_string().len() as f32;
+        let number_font = FontId::new(font.size * ((ICON_SLOT - 9.0) / (digits * lay.char_w)).min(1.0), font.family.clone());
+        let number_color = p.text_dim.gamma_multiply(0.7);
+        let mark = p.text_dim.gamma_multiply(0.45);
+        let (s0, s1) = doc.view.range();
+        let tail = lay.char_w * 0.6;
+        let matches: &[(usize, usize)] = if find_open { &self.find_matches } else { &[] };
+        let mut cursor_rect = None;
+        for (b, g, y) in &shown {
+            let origin = egui::pos2(origin_x - doc.view.left, text_rect.top() + y);
+            let seg = &doc.text[b.start..b.end];
+            let ends_line = doc.text.last_in_line(*b);
+            if s0 < s1 && s0 <= b.end && s1 >= b.start {
+                let a = char_of(seg, s0.max(b.start) - b.start);
+                let z = char_of(seg, s1.min(b.end) - b.start);
+                let extra = if s1 > b.end && ends_line { tail } else { 0.0 };
+                paint_span(&painter, g, origin, a, z, extra, p.selection);
+            }
+            let first = matches.partition_point(|m| m.1 <= b.start);
+            for m in matches[first..].iter().take_while(|m| m.0 < b.end.max(b.start + 1)) {
+                let a = char_of(seg, m.0.max(b.start) - b.start);
+                let z = char_of(seg, m.1.min(b.end) - b.start);
+                let current = find_current == Some(*m);
+                let fill = if current { p.accent.gamma_multiply(0.55) } else { p.accent.gamma_multiply(0.22) };
+                paint_span(&painter, g, origin, a, z, 0.0, fill);
+            }
+            painter.galley(origin, g.clone(), p.text);
+            if show_whitespace {
+                for row in &g.rows {
+                    let rect = row.rect().translate(origin.to_vec2());
+                    for glyph in &row.glyphs {
+                        let left = rect.left() + glyph.pos.x;
+                        let cy = rect.center().y;
+                        match glyph.chr {
+                            ' ' => {
+                                painter.circle_filled(egui::pos2(left + glyph.advance_width / 2.0, cy), 1.3, mark);
+                            }
+                            '\t' => {
+                                let start = left + 2.0;
+                                let end = left + glyph.advance_width - 3.0;
+                                let stroke = Stroke::new(1.0, mark);
+                                painter.line_segment([egui::pos2(start, cy), egui::pos2(end, cy)], stroke);
+                                painter.line_segment([egui::pos2(end - 3.5, cy - 3.5), egui::pos2(end, cy)], stroke);
+                                painter.line_segment([egui::pos2(end - 3.5, cy + 3.5), egui::pos2(end, cy)], stroke);
+                            }
+                            _ => {}
                         }
                     }
-                    if find_open && !self.find_matches.is_empty() {
-                        let clip = ui.clip_rect();
-                        let matches = &self.find_matches;
-                        let mut shapes = Vec::new();
-                        let mut first = 0usize;
-                        let mut next = 0usize;
-                        for row in &out.galley.rows {
-                            let n = row.char_count_excluding_newline().0;
-                            let last = first + n;
-                            let rect = row.rect().translate(out.galley_pos.to_vec2());
-                            let visible = rect.bottom() >= clip.top() && rect.top() <= clip.bottom();
-                            while next < matches.len() && matches[next].1 <= first {
-                                next += 1;
-                            }
-                            let mut k = next;
-                            while k < matches.len() && matches[k].0 < last {
-                                let a = matches[k].0.max(first) - first;
-                                let b = matches[k].1.min(last) - first;
-                                if a >= n || b == 0 || b > n {
-                                    k += 1;
-                                    continue;
-                                }
-                                let x0 = rect.left() + row.glyphs[a].pos.x;
-                                let x1 = if b < n {
-                                    rect.left() + row.glyphs[b].pos.x
-                                } else {
-                                    rect.left() + row.glyphs[b - 1].pos.x + row.glyphs[b - 1].advance_width
-                                };
-                                let hit = egui::Rect::from_x_y_ranges(x0..=x1, rect.y_range());
-                                let current = find_current == Some(matches[k]);
-                                if visible {
-                                    let fill = if current { p.accent.gamma_multiply(0.55) } else { p.accent.gamma_multiply(0.22) };
-                                    shapes.push(egui::Shape::rect_filled(hit, 2.0, fill));
-                                }
-                                if current && jump.is_some() {
-                                    ui.scroll_to_rect(hit.expand(24.0), Some(egui::Align::Center));
-                                }
-                                k += 1;
-                            }
-                            first = last + usize::from(row.ends_with_newline);
-                        }
-                        ui.painter().set(under, egui::Shape::Vec(shapes));
-                    }
-                    if line_numbers {
-                        let clip = ui.clip_rect();
-                        ui.painter().rect_filled(
-                            egui::Rect::from_x_y_ranges(
-                                gutter.x_range(),
-                                gutter.top().max(clip.top())..=gutter.bottom().max(clip.bottom()),
-                            ),
-                            0.0,
-                            p.bar,
-                        );
-                        let color = p.text_dim.gamma_multiply(0.7);
-                        let mut line = 1;
-                        let mut starts_line = true;
-                        for row in &out.galley.rows {
-                            let y = out.galley_pos.y + row.pos.y;
-                            if starts_line && y + row.rect().height() >= clip.top() && y <= clip.bottom() {
-                                ui.painter().text(
-                                    egui::pos2(gutter.right() - 4.0, y + row.rect().height() / 2.0),
-                                    Align2::RIGHT_CENTER,
-                                    line.to_string(),
-                                    number_font.clone(),
-                                    color,
-                                );
-                            }
-                            if row.ends_with_newline {
-                                line += 1;
-                                starts_line = true;
-                            } else {
-                                starts_line = false;
-                            }
-                        }
-                    }
-                    if show_whitespace {
-                        let clip = ui.clip_rect();
-                        let mark = p.text_dim.gamma_multiply(0.45);
-                        for row in &out.galley.rows {
-                            let rect = row.rect().translate(out.galley_pos.to_vec2());
-                            if rect.bottom() < clip.top() || rect.top() > clip.bottom() {
-                                continue;
-                            }
-                            for glyph in &row.glyphs {
-                                let left = rect.left() + glyph.pos.x;
-                                let y = rect.center().y;
-                                match glyph.chr {
-                                    ' ' => {
-                                        ui.painter().circle_filled(egui::pos2(left + glyph.advance_width / 2.0, y), 1.3, mark);
-                                    }
-                                    '\t' => {
-                                        let start = left + 2.0;
-                                        let end = left + glyph.advance_width - 3.0;
-                                        let stroke = Stroke::new(1.0, mark);
-                                        ui.painter().line_segment([egui::pos2(start, y), egui::pos2(end, y)], stroke);
-                                        ui.painter().line_segment([egui::pos2(end - 3.5, y - 3.5), egui::pos2(end, y)], stroke);
-                                        ui.painter().line_segment([egui::pos2(end - 3.5, y + 3.5), egui::pos2(end, y)], stroke);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    if out.response.response.changed() {
-                        self.edited_at.insert(doc_id, self.started.elapsed().as_secs_f64());
-                        self.session_changed = true;
-                    }
-                    if self.focus_editor && !dialog {
-                        out.response.response.request_focus();
-                        self.focus_editor = false;
-                    }
+                }
+            }
+            if line_numbers && doc.text.first_in_line(*b) {
+                numbers.text(
+                    egui::pos2(gutter.right() - 4.0, origin.y + lay.line_h / 2.0),
+                    Align2::RIGHT_CENTER,
+                    (b.line + 1).to_string(),
+                    number_font.clone(),
+                    number_color,
+                );
+            }
+            if doc.text.block_at(doc.view.cursor).start == b.start {
+                let r = g.pos_from_cursor(lay.cursor_in(&doc.text, *b, doc.view.cursor, doc.view.next_row));
+                cursor_rect = Some(r.translate(origin.to_vec2()));
+            }
+        }
+        if let Some(r) = cursor_rect {
+            if focused && !dialog && ctx.input(|i| i.focused) {
+                egui::text_selection::visuals::paint_text_cursor(ui, &painter, r, now - doc.view.touched);
+            }
+            if focused && !dialog {
+                let to_global = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+                ctx.output_mut(|o| {
+                    o.ime = Some(egui::output::IMEOutput {
+                        purpose: egui::IMEPurpose::Normal,
+                        rect: to_global * text_rect,
+                        cursor_rect: to_global * r,
+                        should_interrupt_composition: false,
+                    });
                 });
-            });
+            }
+        }
+        let no_room = std::mem::take(&mut doc.no_room);
+        if doc.text.version() != version {
+            self.edited_at.insert(doc_id, self.started.elapsed().as_secs_f64());
+            self.session_changed = true;
+        }
+        if no_room {
+            self.say("There isn't enough free memory for that change, so it wasn't made. Your text is as it was. Close other programs or tabs, then try again.".to_owned());
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -3218,6 +3884,7 @@ impl Stillpad {
         }
         match self.keep_before_exit() {
             Ok(()) => {
+                self.session_changed = false;
                 self.allow_close = true;
                 exit_soon();
             }
@@ -3240,6 +3907,123 @@ enum CloseAnswer {
 
 impl eframe::App for Stillpad {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.guarded(|app| app.run_logic(ctx));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.allow_close {
+            self.allow_close = true;
+            if !self.use_session || self.keep_before_exit().is_err() {
+                let _ = self.keep_recovery();
+            }
+        }
+        self.keep_last_words();
+        if self.crashed {
+            let _ = std::fs::remove_file(stops_path());
+        }
+        exit_soon();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.guarded(|app| app.draw(ui, frame));
+    }
+}
+
+impl Stillpad {
+    fn guarded(&mut self, work: impl FnOnce(&mut Self)) {
+        if cfg!(test) {
+            return work(self);
+        }
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self))).is_ok() {
+            return;
+        }
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.rescue())).unwrap_or(false);
+        if again {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+        }
+        std::process::exit(1);
+    }
+
+    fn keep_last_words(&mut self) {
+        if !self.allow_close || self.quit || !std::mem::take(&mut self.session_changed) {
+            return;
+        }
+        if !self.use_session || save_session(&self.docs, self.active).is_err() {
+            let _ = recover(&self.docs);
+        }
+    }
+
+    fn one_shortcut_at_a_time(&mut self, ctx: &egui::Context) {
+        ctx.input_mut(|i| {
+            if !self.held.is_empty() {
+                let mut events = std::mem::take(&mut self.held);
+                events.append(&mut i.events);
+                i.events = events;
+            }
+            if !self.allow_close {
+                if let Some(at) = split_point(&i.events) {
+                    self.held = i.events.split_off(at);
+                }
+            }
+        });
+        if !self.held.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn rescue(&mut self) -> bool {
+        if self.allow_close || self.quit {
+            return false;
+        }
+        self.finish_keeping(true);
+        let kept = self.use_session && save_session(&self.docs, self.active).is_ok();
+        if !kept {
+            let _ = recover(&self.docs);
+        }
+        let stops = if self.now() > STEADY_TIME { 1 } else { stops_in_a_row() + 1 };
+        self.use_session && write_private(&stops_path(), stops.to_string().as_bytes()).is_ok() && stops <= STOPS_LIMIT
+    }
+
+    fn after_stops(&mut self) {
+        let stops = stops_in_a_row();
+        if stops == 0 || !self.use_session {
+            return;
+        }
+        self.crashed = true;
+        if stops < STOPS_LIMIT || self.docs.is_empty() {
+            self.say("Something went wrong and Stillpad had to restart. Your tabs were kept.".to_owned());
+            return;
+        }
+        if recover(&self.docs).is_err() {
+            return;
+        }
+        let aside = (1..1000)
+            .map(|n| session_path().with_extension(if n == 1 { "set-aside".to_owned() } else { format!("set-aside-{n}") }))
+            .find(|p| !p.exists());
+        let Some(aside) = aside else { return };
+        if std::fs::copy(session_path(), &aside).is_err() {
+            return;
+        }
+        let files: Vec<String> = self.docs.iter().filter_map(|d| d.path.as_ref()).map(|p| p.display().to_string()).collect();
+        let dirty = self.docs.iter().any(|d| d.dirty() && !d.text.is_empty());
+        self.docs.clear();
+        self.active = 0;
+        let mut message = "Stillpad stopped several times in a row, so it opened without your last tabs.".to_owned();
+        if dirty {
+            message.push_str(&format!(" Nothing is lost: the unsaved text is in this folder:\n\n{}", recovered_dir().display()));
+        }
+        if !files.is_empty() {
+            message.push_str(&format!("\n\nThese files were open:\n\n{}", files.join("\n")));
+        }
+        self.say(message);
+    }
+
+    fn run_logic(&mut self, ctx: &egui::Context) {
+        if self.crashed && self.now() > STEADY_TIME && std::fs::remove_file(stops_path()).is_ok() {
+            self.crashed = false;
+        }
         self.take_incoming(ctx);
         self.track_window(ctx);
         self.handle_close(ctx);
@@ -3259,17 +4043,7 @@ impl eframe::App for Stillpad {
         self.keep_session(ctx);
     }
 
-    fn on_exit(&mut self) {
-        if !self.allow_close {
-            self.allow_close = true;
-            if !self.use_session || self.keep_before_exit().is_err() {
-                let _ = self.keep_recovery();
-            }
-        }
-        exit_soon();
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn draw(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.icons_set {
             self.icons_set = set_window_icons();
@@ -3281,6 +4055,7 @@ impl eframe::App for Stillpad {
             self.open_path(&p);
         }
 
+        self.one_shortcut_at_a_time(&ctx);
         if !self.has_dialog() {
             self.shortcuts(&ctx);
         }
@@ -3316,11 +4091,12 @@ impl eframe::App for Stillpad {
             .show(ui, |ui| self.editor(ui));
 
         self.dialogs(&ctx);
-        if let Some(action) = self.pending.take() {
+        if let Some(action) = self.pending.take().filter(|_| !self.allow_close) {
             self.run_file_action(action, frame);
         }
         self.auto_save(&ctx);
         self.keep_session(&ctx);
+        self.keep_last_words();
         if self.quit {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             exit_soon();
@@ -3333,6 +4109,1200 @@ impl eframe::App for Stillpad {
                 .rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, line), egui::StrokeKind::Inside);
         }
     }
+}
+
+const SEG_BYTES: usize = 2048;
+const SEG_SLACK: usize = 256;
+const TOP_PAD: f32 = 12.0;
+const BOTTOM_PAD: f32 = 12.0;
+const RIGHT_PAD: f32 = 16.0;
+const UNDO_KEEP: usize = 32 * 1024 * 1024;
+const UNDO_JOIN: f64 = 1.0;
+const BAR_THIN: f32 = 6.0;
+const BAR_WIDE: f32 = 10.0;
+const BAR_MIN: f32 = 24.0;
+const WALK_LIMIT: usize = 100_000;
+
+static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn fresh_version() -> u64 {
+    VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn floor_boundary(s: &str, at: usize) -> usize {
+    let mut at = at.min(s.len());
+    while !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+fn line_starts(s: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut from = 0;
+    while let Some(k) = s[from..].find('\n') {
+        from += k + 1;
+        starts.push(from);
+    }
+    starts.shrink_to_fit();
+    starts
+}
+
+fn count_chars(s: &str) -> usize {
+    s.bytes().filter(|&b| (b as i8) >= -0x40).count()
+}
+
+fn count_words(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut n = 0;
+    let mut in_word = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let space = if b < 0x80 {
+            i += 1;
+            b == b' ' || (b'\t'..=b'\r').contains(&b)
+        } else {
+            let c = s[i..].chars().next().unwrap_or(' ');
+            i += c.len_utf8();
+            c.is_whitespace()
+        };
+        if !space && !in_word {
+            n += 1;
+        }
+        in_word = !space;
+    }
+    n
+}
+
+fn word_starts(s: &str, before: Option<char>, after: Option<char>) -> usize {
+    let blank = |c: char| c.is_whitespace();
+    let joined = before.is_some_and(|c| !blank(c)) && s.chars().next().is_some_and(|c| !blank(c));
+    let next = after.is_some_and(|c| !blank(c)) && s.chars().next_back().or(before).is_none_or(blank);
+    (count_words(s) + usize::from(next)).saturating_sub(usize::from(joined))
+}
+
+struct Counts {
+    lines: Vec<usize>,
+    chars: usize,
+    words: usize,
+}
+
+impl Counts {
+    fn of(s: &str) -> Self {
+        let (lines, (chars, words)) = together(s.len(), || line_starts(s), || together(s.len(), || count_chars(s), || count_words(s)));
+        Self { lines, chars, words }
+    }
+}
+
+const ROOM_MIN: usize = 1024;
+const ROOM_MAX: usize = 8 * 1024 * 1024;
+
+#[derive(Clone)]
+struct Text {
+    s: String,
+    lines: Vec<usize>,
+    version: u64,
+    chars: usize,
+    words: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Block {
+    line: usize,
+    start: usize,
+    end: usize,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self::new(String::new())
+    }
+}
+
+impl Text {
+    fn new(s: String) -> Self {
+        let counts = Counts::of(&s);
+        Self::counted(s, counts)
+    }
+
+    fn counted(s: String, counts: Counts) -> Self {
+        Self { s, lines: counts.lines, version: fresh_version(), chars: counts.chars, words: counts.words }
+    }
+
+    fn make_room(&mut self, extra: usize) -> bool {
+        if self.s.capacity() - self.s.len() >= extra {
+            return true;
+        }
+        let spare = (self.s.len() / 16).clamp(ROOM_MIN, ROOM_MAX);
+        self.s.try_reserve_exact(extra.saturating_add(spare)).is_ok() || self.s.try_reserve_exact(extra).is_ok()
+    }
+
+    fn as_str(&self) -> &str {
+        &self.s
+    }
+
+    fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn line_start(&self, line: usize) -> usize {
+        self.lines[line.min(self.lines.len() - 1)]
+    }
+
+    fn line_end(&self, line: usize) -> usize {
+        match self.lines.get(line + 1) {
+            Some(&next) => next - 1,
+            None => self.s.len(),
+        }
+    }
+
+    fn line_of(&self, at: usize) -> usize {
+        self.lines.partition_point(|&p| p <= at).saturating_sub(1)
+    }
+
+    fn splice(&mut self, range: std::ops::Range<usize>, with: &str) -> bool {
+        let start = floor_boundary(&self.s, range.start);
+        let end = floor_boundary(&self.s, range.end).max(start);
+        if !self.make_room(with.len().saturating_sub(end - start)) {
+            return false;
+        }
+        let before = self.s[..start].chars().next_back();
+        let after = self.s[end..].chars().next();
+        let words_before = word_starts(&self.s[start..end], before, after);
+        let chars_before = count_chars(&self.s[start..end]);
+        self.s.replace_range(start..end, with);
+        let words_after = word_starts(with, before, after);
+        self.words = (self.words + words_after).saturating_sub(words_before);
+        self.chars = (self.chars + count_chars(with)).saturating_sub(chars_before);
+        let first = self.lines.partition_point(|&p| p <= start);
+        let last = self.lines.partition_point(|&p| p <= end);
+        let removed = end - start;
+        if with.len() != removed {
+            for p in &mut self.lines[last..] {
+                *p = *p + with.len() - removed;
+            }
+        }
+        let added: Vec<usize> = with.match_indices('\n').map(|(k, _)| start + k + 1).collect();
+        self.lines.splice(first..last, added);
+        self.version = fresh_version();
+        true
+    }
+
+    fn cut(&self, ls: usize, le: usize, k: usize) -> usize {
+        let n = ls + k * SEG_BYTES;
+        if k == 0 || n >= le {
+            return n.min(le);
+        }
+        let bytes = self.s.as_bytes();
+        let low = n - SEG_SLACK;
+        match bytes[low..n].iter().rposition(|&c| c == b' ' || c == b'\t') {
+            Some(i) => low + i + 1,
+            None => floor_boundary(&self.s, n),
+        }
+    }
+
+    fn block_from(&self, line: usize, start: usize) -> Block {
+        let b = self.block_at(start);
+        if b.line == line { b } else { Block { line, start, end: start } }
+    }
+
+    fn block_at(&self, at: usize) -> Block {
+        let at = floor_boundary(&self.s, at);
+        let line = self.line_of(at);
+        let ls = self.line_start(line);
+        let le = self.line_end(line);
+        let mut k = (at - ls) / SEG_BYTES;
+        if self.cut(ls, le, k + 1) <= at && self.cut(ls, le, k + 1) < le {
+            k += 1;
+        } else if k > 0 && (self.cut(ls, le, k) > at || self.cut(ls, le, k) >= le) {
+            k -= 1;
+        }
+        Block { line, start: self.cut(ls, le, k), end: self.cut(ls, le, k + 1) }
+    }
+
+    fn next_block(&self, b: Block) -> Option<Block> {
+        if b.end < self.line_end(b.line) {
+            Some(self.block_from(b.line, b.end))
+        } else if b.line + 1 < self.line_count() {
+            Some(self.block_from(b.line + 1, self.line_start(b.line + 1)))
+        } else {
+            None
+        }
+    }
+
+    fn prev_block(&self, b: Block) -> Option<Block> {
+        if b.start > self.line_start(b.line) {
+            Some(self.block_at(b.start - 1))
+        } else if b.line > 0 {
+            Some(self.block_at(self.line_end(b.line - 1)))
+        } else {
+            None
+        }
+    }
+
+    fn first_in_line(&self, b: Block) -> bool {
+        b.start == self.line_start(b.line)
+    }
+
+    fn last_in_line(&self, b: Block) -> bool {
+        b.end == self.line_end(b.line)
+    }
+
+    fn longest_line(&self) -> usize {
+        let mut longest = 0;
+        for (i, &start) in self.lines.iter().enumerate() {
+            let end = self.lines.get(i + 1).map_or(self.s.len(), |&n| n - 1);
+            longest = longest.max(end - start);
+            if longest >= SEG_BYTES {
+                return SEG_BYTES;
+            }
+        }
+        longest
+    }
+}
+
+#[cfg(test)]
+impl Text {
+    fn push_str(&mut self, more: &str) {
+        let end = self.len();
+        self.splice(end..end, more);
+    }
+
+    fn push(&mut self, c: char) {
+        self.push_str(c.encode_utf8(&mut [0; 4]));
+    }
+
+    fn clear(&mut self) {
+        let end = self.len();
+        self.splice(0..end, "");
+    }
+}
+
+impl std::ops::Deref for Text {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.s
+    }
+}
+
+impl std::fmt::Debug for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.s, f)
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.s, f)
+    }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Self) -> bool {
+        self.s == other.s
+    }
+}
+
+impl PartialEq<str> for Text {
+    fn eq(&self, other: &str) -> bool {
+        self.s == other
+    }
+}
+
+impl PartialEq<&str> for Text {
+    fn eq(&self, other: &&str) -> bool {
+        self.s == *other
+    }
+}
+
+impl PartialEq<String> for Text {
+    fn eq(&self, other: &String) -> bool {
+        self.s == *other
+    }
+}
+
+impl PartialEq<Saved> for Text {
+    fn eq(&self, other: &Saved) -> bool {
+        *other == self.s.as_str()
+    }
+}
+
+impl From<String> for Text {
+    fn from(s: String) -> Self {
+        Self::new(s)
+    }
+}
+
+impl From<&str> for Text {
+    fn from(s: &str) -> Self {
+        Self::new(s.to_owned())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Saved {
+    len: usize,
+    digest: (u64, u64),
+    version: u64,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self::from("")
+    }
+}
+
+impl From<&str> for Saved {
+    fn from(s: &str) -> Self {
+        Self { len: s.len(), digest: digest(s), version: fresh_version() }
+    }
+}
+
+impl PartialEq<str> for Saved {
+    fn eq(&self, other: &str) -> bool {
+        self.len == other.len() && self.digest == digest(other)
+    }
+}
+
+impl PartialEq<&str> for Saved {
+    fn eq(&self, other: &&str) -> bool {
+        *self == **other
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Reveal {
+    No,
+    Near,
+    Center,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct View {
+    cursor: usize,
+    anchor: usize,
+    next_row: bool,
+    h_pos: Option<f32>,
+    top: usize,
+    dy: f32,
+    left: f32,
+    touched: f64,
+    reveal: Reveal,
+    ime: Option<(usize, usize, u64)>,
+    bar_grab: Option<f32>,
+    hbar_grab: Option<f32>,
+}
+
+impl View {
+    fn new() -> Self {
+        Self {
+            cursor: 0,
+            anchor: 0,
+            next_row: false,
+            h_pos: None,
+            top: 0,
+            dy: -TOP_PAD,
+            left: 0.0,
+            touched: 0.0,
+            reveal: Reveal::No,
+            ime: None,
+            bar_grab: None,
+            hbar_grab: None,
+        }
+    }
+
+    fn range(&self) -> (usize, usize) {
+        (self.cursor.min(self.anchor), self.cursor.max(self.anchor))
+    }
+
+    fn put(&mut self, at: usize, keep_anchor: bool) {
+        self.cursor = at;
+        if !keep_anchor {
+            self.anchor = at;
+        }
+    }
+
+    fn want(&mut self, reveal: Reveal) {
+        if reveal == Reveal::Center || self.reveal == Reveal::No {
+            self.reveal = reveal;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Edit {
+    at: usize,
+    removed: String,
+    inserted: String,
+    before: (usize, usize),
+    after: (usize, usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum EditKind {
+    Type,
+    Erase,
+    Other,
+}
+
+#[derive(Clone, Default)]
+struct Undo {
+    done: std::collections::VecDeque<Vec<Edit>>,
+    undone: Vec<Vec<Edit>>,
+    version: u64,
+    bytes: usize,
+    last: Option<(EditKind, f64)>,
+}
+
+fn edit_size(group: &[Edit]) -> usize {
+    group.iter().map(|e| e.removed.len() + e.inserted.len()).sum()
+}
+
+impl Undo {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn push(&mut self, edit: Edit, kind: EditKind, now: f64) {
+        self.undone.clear();
+        self.bytes += edit.removed.len() + edit.inserted.len();
+        let join = matches!(self.last, Some((k, t)) if k == kind && kind != EditKind::Other && now - t < UNDO_JOIN);
+        self.last = Some((kind, now));
+        let mut edit = Some(edit);
+        if join {
+            if let Some(group) = self.done.back_mut() {
+                if let Some(prev) = group.last_mut() {
+                    let e = edit.as_ref().expect("edit");
+                    if prev.after == e.before {
+                        if kind == EditKind::Type && prev.removed.is_empty() && e.removed.is_empty() && e.at == prev.at + prev.inserted.len() {
+                            prev.inserted.push_str(&e.inserted);
+                            prev.after = e.after;
+                            edit = None;
+                        } else if kind == EditKind::Erase && prev.inserted.is_empty() && e.inserted.is_empty() && e.at + e.removed.len() == prev.at {
+                            prev.removed.insert_str(0, &e.removed);
+                            prev.at = e.at;
+                            prev.after = e.after;
+                            edit = None;
+                        } else if kind == EditKind::Erase && prev.inserted.is_empty() && e.inserted.is_empty() && e.at == prev.at {
+                            prev.removed.push_str(&e.removed);
+                            prev.after = e.after;
+                            edit = None;
+                        }
+                    }
+                    if let Some(e) = edit.take() {
+                        if prev.after == e.before {
+                            group.push(e);
+                        } else {
+                            edit = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e) = edit {
+            self.done.push_back(vec![e]);
+        }
+        while self.bytes > UNDO_KEEP && self.done.len() > 1 {
+            if let Some(old) = self.done.pop_front() {
+                self.bytes = self.bytes.saturating_sub(edit_size(&old));
+            }
+        }
+    }
+}
+
+fn prev_char(s: &str, at: usize) -> usize {
+    s[..at].chars().next_back().map_or(0, |c| at - c.len_utf8())
+}
+
+fn next_char(s: &str, at: usize) -> usize {
+    s[at..].chars().next().map_or(s.len(), |c| at + c.len_utf8())
+}
+
+fn char_class(c: char) -> u8 {
+    if c == '\n' {
+        3
+    } else if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+fn next_word(s: &str, at: usize) -> usize {
+    let mut i = at;
+    let Some(c) = s[i..].chars().next() else { return i };
+    if c == '\n' {
+        return i + 1;
+    }
+    let skip_space = |i: &mut usize| {
+        while let Some(c) = s[*i..].chars().next() {
+            if char_class(c) != 0 {
+                break;
+            }
+            *i += c.len_utf8();
+        }
+    };
+    if cfg!(target_os = "macos") {
+        skip_space(&mut i);
+    }
+    let k = s[i..].chars().next().map_or(0, char_class);
+    if k != 0 && k != 3 {
+        while let Some(c) = s[i..].chars().next() {
+            if char_class(c) != k {
+                break;
+            }
+            i += c.len_utf8();
+        }
+    }
+    if !cfg!(target_os = "macos") {
+        skip_space(&mut i);
+    }
+    i
+}
+
+fn prev_word(s: &str, at: usize) -> usize {
+    let mut i = at;
+    while let Some(c) = s[..i].chars().next_back() {
+        if char_class(c) != 0 {
+            break;
+        }
+        i -= c.len_utf8();
+    }
+    let Some(c) = s[..i].chars().next_back() else { return i };
+    if c == '\n' {
+        return if i == at { i - 1 } else { i };
+    }
+    let k = char_class(c);
+    while let Some(c) = s[..i].chars().next_back() {
+        if char_class(c) != k {
+            break;
+        }
+        i -= c.len_utf8();
+    }
+    i
+}
+
+fn word_at(s: &str, at: usize) -> (usize, usize) {
+    let after = s[at..].chars().next().filter(|&c| c != '\n');
+    let before = s[..at].chars().next_back().filter(|&c| c != '\n');
+    let c = match (before, after) {
+        (Some(b), Some(a)) if char_class(a) == 0 && char_class(b) != 0 => b,
+        (_, Some(a)) => a,
+        (Some(b), None) => b,
+        (None, None) => return (at, at),
+    };
+    let k = char_class(c);
+    let mut a = at;
+    while let Some(c) = s[..a].chars().next_back() {
+        if char_class(c) != k {
+            break;
+        }
+        a -= c.len_utf8();
+    }
+    let mut b = at;
+    while let Some(c) = s[b..].chars().next() {
+        if char_class(c) != k {
+            break;
+        }
+        b += c.len_utf8();
+    }
+    (a, b)
+}
+
+fn char_of(seg: &str, byte: usize) -> usize {
+    count_chars(&seg[..floor_boundary(seg, byte)])
+}
+
+fn byte_of(seg: &str, chars: usize) -> usize {
+    seg.char_indices().nth(chars).map_or(seg.len(), |(i, _)| i)
+}
+
+fn unindent(line: &str, tab_size: usize) -> &str {
+    if let Some(rest) = line.strip_prefix('\t') {
+        return rest;
+    }
+    let spaces = line.bytes().take(tab_size.max(1)).take_while(|&b| b == b' ').count();
+    &line[spaces..]
+}
+
+struct Lay {
+    font: FontId,
+    color: Color32,
+    line_h: f32,
+    char_w: f32,
+    wrap: f32,
+}
+
+type Shown = Vec<(Block, Arc<egui::Galley>, f32)>;
+
+impl Lay {
+    fn galley(&self, ui: &egui::Ui, text: &str) -> Arc<egui::Galley> {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), self.font.clone(), self.color, self.wrap);
+        job.keep_trailing_whitespace = true;
+        for section in &mut job.sections {
+            section.format.line_height = Some(self.line_h);
+        }
+        ui.painter().layout_job(job)
+    }
+
+    fn block(&self, ui: &egui::Ui, text: &Text, b: Block) -> (Arc<egui::Galley>, f32) {
+        let g = self.galley(ui, &text[b.start..b.end]);
+        let h = g.size().y.max(self.line_h);
+        (g, h)
+    }
+
+    fn cursor_in(&self, text: &Text, b: Block, at: usize, next_row: bool) -> egui::text::CCursor {
+        let seg = &text[b.start..b.end];
+        egui::text::CCursor { index: egui::text::CharIndex(char_of(seg, at.saturating_sub(b.start))), prefer_next_row: next_row }
+    }
+}
+
+fn settle(ui: &egui::Ui, lay: &Lay, text: &Text, view: &mut View, view_h: f32) {
+    if !view.dy.is_finite() {
+        view.dy = 0.0;
+    }
+    let mut b = text.block_at(view.top);
+    let mut steps = 0;
+    while steps < WALK_LIMIT {
+        steps += 1;
+        if view.dy < 0.0 {
+            match text.prev_block(b) {
+                Some(p) => {
+                    view.dy += lay.block(ui, text, p).1;
+                    b = p;
+                }
+                None => {
+                    view.dy = view.dy.max(-TOP_PAD);
+                    break;
+                }
+            }
+        } else {
+            let h = lay.block(ui, text, b).1;
+            if view.dy < h {
+                break;
+            }
+            match text.next_block(b) {
+                Some(n) => {
+                    view.dy -= h;
+                    b = n;
+                }
+                None => break,
+            }
+        }
+    }
+    view.top = b.start;
+    let mut y = -view.dy;
+    let mut e = b;
+    let mut steps = 0;
+    loop {
+        y += lay.block(ui, text, e).1;
+        steps += 1;
+        if y + BOTTOM_PAD >= view_h || steps > WALK_LIMIT {
+            return;
+        }
+        match text.next_block(e) {
+            Some(n) => e = n,
+            None => break,
+        }
+    }
+    view.dy -= view_h - (y + BOTTOM_PAD);
+    let mut steps = 0;
+    while view.dy < 0.0 && steps < WALK_LIMIT {
+        steps += 1;
+        match text.prev_block(b) {
+            Some(p) => {
+                view.dy += lay.block(ui, text, p).1;
+                b = p;
+            }
+            None => {
+                view.dy = view.dy.max(-TOP_PAD);
+                break;
+            }
+        }
+    }
+    view.top = b.start;
+}
+
+fn visible(ui: &egui::Ui, lay: &Lay, text: &Text, view: &View, view_h: f32) -> Shown {
+    let mut out = Vec::new();
+    let mut b = text.block_at(view.top);
+    let mut y = -view.dy;
+    loop {
+        let (g, h) = lay.block(ui, text, b);
+        out.push((b, g, y));
+        y += h;
+        if y >= view_h || out.len() > WALK_LIMIT {
+            break;
+        }
+        match text.next_block(b) {
+            Some(n) => b = n,
+            None => break,
+        }
+    }
+    out
+}
+
+fn byte_at(text: &Text, shown: &Shown, pos: Vec2) -> (usize, bool) {
+    let Some(first) = shown.first() else { return (0, false) };
+    let (b, g, y) = shown.iter().rev().find(|e| e.2 <= pos.y).unwrap_or(first);
+    let c = g.cursor_from_pos(Vec2::new(pos.x, pos.y - y));
+    (b.start + byte_of(&text[b.start..b.end], c.index.0), c.prefer_next_row)
+}
+
+fn step_row(ui: &egui::Ui, lay: &Lay, text: &Text, at: usize, next_row: bool, h_pos: Option<f32>, down: bool) -> (usize, bool, Option<f32>) {
+    let b = text.block_at(at);
+    let (g, _) = lay.block(ui, text, b);
+    let c = lay.cursor_in(text, b, at, next_row);
+    let row = g.layout_from_cursor(c).row;
+    let x = h_pos.unwrap_or_else(|| g.pos_from_cursor(c).center().x);
+    let seg = &text[b.start..b.end];
+    if down && row + 1 < g.rows.len() {
+        let (n, _) = g.cursor_down_one_row(&c, Some(x));
+        return (b.start + byte_of(seg, n.index.0), n.prefer_next_row, Some(x));
+    }
+    if !down && row > 0 {
+        let (n, _) = g.cursor_up_one_row(&c, Some(x));
+        return (b.start + byte_of(seg, n.index.0), n.prefer_next_row, Some(x));
+    }
+    let other = if down { text.next_block(b) } else { text.prev_block(b) };
+    let Some(o) = other else {
+        return if down { (text.len(), false, None) } else { (0, false, None) };
+    };
+    let (g2, _) = lay.block(ui, text, o);
+    let r = if down { 0 } else { g2.rows.len().saturating_sub(1) };
+    let Some(placed) = g2.rows.get(r) else { return (o.start, false, Some(x)) };
+    let before: usize = g2.rows[..r].iter().map(|row| row.char_count_including_newline().0).sum();
+    let col = placed.char_at(x - placed.pos.x).0;
+    let next_row = col < placed.char_count_excluding_newline().0;
+    (o.start + byte_of(&text[o.start..o.end], before + col), next_row, Some(x))
+}
+
+fn row_edge(ui: &egui::Ui, lay: &Lay, text: &Text, at: usize, next_row: bool, end: bool) -> (usize, bool) {
+    let b = text.block_at(at);
+    let (g, _) = lay.block(ui, text, b);
+    let c = lay.cursor_in(text, b, at, next_row);
+    let seg = &text[b.start..b.end];
+    if !end && text.first_in_line(b) && g.layout_from_cursor(c).row == 0 {
+        let line_end = text.line_end(b.line);
+        let indent = b.start + text[b.start..line_end].bytes().take_while(|&ch| ch == b' ' || ch == b'\t').count();
+        return (if at == indent { b.start } else { indent }, true);
+    }
+    let n = if end { g.cursor_end_of_row(&c) } else { g.cursor_begin_of_row(&c) };
+    (b.start + byte_of(seg, n.index.0), n.prefer_next_row)
+}
+
+fn reveal_cursor(ui: &egui::Ui, lay: &Lay, text: &Text, view: &mut View, view_h: f32, view_w: f32) {
+    let how = std::mem::replace(&mut view.reveal, Reveal::No);
+    if how == Reveal::No {
+        return;
+    }
+    settle(ui, lay, text, view, view_h);
+    let b = text.block_at(view.cursor);
+    let (g, _) = lay.block(ui, text, b);
+    let r = g.pos_from_cursor(lay.cursor_in(text, b, view.cursor, view.next_row));
+    let top = text.block_at(view.top);
+    let mut found = None;
+    if b.start >= top.start {
+        let mut y = -view.dy;
+        let mut e = top;
+        let mut steps = 0;
+        loop {
+            if e.start == b.start {
+                found = Some(y);
+                break;
+            }
+            y += lay.block(ui, text, e).1;
+            steps += 1;
+            if y > view_h || steps > 1000 {
+                break;
+            }
+            match text.next_block(e) {
+                Some(n) => e = n,
+                None => break,
+            }
+        }
+    }
+    let margin = (lay.line_h * 0.5).min(view_h * 0.25);
+    let top_margin = if text.prev_block(b).is_none() && r.min.y <= 0.5 { TOP_PAD } else { margin };
+    let bottom_margin = if text.next_block(b).is_none() && r.max.y >= g.size().y - 0.5 { BOTTOM_PAD } else { margin };
+    match found {
+        Some(y) => {
+            let row_top = y + r.min.y;
+            let row_bottom = y + r.max.y;
+            let outside = row_top < 0.0 || row_bottom > view_h;
+            if how == Reveal::Center && outside {
+                view.dy += (row_top + row_bottom) / 2.0 - view_h / 2.0;
+            } else if row_top < 0.0 {
+                view.dy += row_top - top_margin;
+            } else if row_bottom > view_h {
+                view.dy += row_bottom - view_h + bottom_margin;
+            }
+        }
+        None => {
+            let above = b.start < top.start;
+            view.top = b.start;
+            view.dy = if how == Reveal::Center {
+                (r.min.y + r.max.y) / 2.0 - view_h / 2.0
+            } else if above {
+                r.min.y - top_margin
+            } else {
+                r.max.y - view_h + bottom_margin
+            };
+        }
+    }
+    settle(ui, lay, text, view, view_h);
+    if lay.wrap.is_infinite() {
+        let x = r.min.x;
+        let room = lay.char_w * 4.0;
+        if x < view.left + room {
+            view.left = (x - room).max(0.0);
+        } else if x > view.left + view_w - room {
+            view.left = x - view_w + room;
+        }
+    }
+}
+
+fn paint_span(painter: &egui::Painter, g: &egui::Galley, origin: egui::Pos2, a: usize, z: usize, tail: f32, color: Color32) {
+    let mut rs = 0;
+    let last = g.rows.len().saturating_sub(1);
+    for (i, row) in g.rows.iter().enumerate() {
+        let n = row.char_count_including_newline().0;
+        let re = rs + n;
+        let lo = a.max(rs);
+        let hi = z.min(re);
+        let extra = if i == last && hi == re && tail > 0.0 { tail } else { 0.0 };
+        if lo < hi || (lo == hi && extra > 0.0 && lo <= re) {
+            let x0 = row.pos.x + row.x_offset(egui::text::CharIndex(lo - rs));
+            let x1 = row.pos.x + row.x_offset(egui::text::CharIndex(hi - rs)) + extra;
+            let rect = egui::Rect::from_min_max(egui::pos2(x0, row.min_y()), egui::pos2(x1, row.max_y()));
+            painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, color);
+        }
+        rs = re;
+    }
+}
+
+fn editor_key(ui: &egui::Ui, lay: &Lay, doc: &mut Doc, key: Key, m: Modifiers, now: f64, tab_size: usize, view_h: f32) {
+    let mac = cfg!(target_os = "macos");
+    let word = if mac { m.alt } else { m.ctrl };
+    let shift = m.shift;
+    let (s0, s1) = doc.view.range();
+    let at = doc.view.cursor;
+    let len = doc.text.len();
+    let mut go: Option<(usize, bool)> = None;
+    let mut keep_h = false;
+    match key {
+        Key::A if m.command => {
+            doc.view.anchor = 0;
+            doc.view.cursor = len;
+            doc.view.next_row = false;
+            doc.undo.last = None;
+        }
+        Key::Z if m.command && !shift => {
+            doc.undo_step(false);
+        }
+        Key::Z if m.command && shift => {
+            doc.undo_step(true);
+        }
+        Key::Y if m.command => {
+            doc.undo_step(true);
+        }
+        Key::ArrowLeft if !shift && s0 < s1 && !word && !m.mac_cmd => go = Some((s0, true)),
+        Key::ArrowRight if !shift && s0 < s1 && !word && !m.mac_cmd => go = Some((s1, false)),
+        Key::ArrowLeft => {
+            go = Some(if word {
+                (prev_word(&doc.text, at), true)
+            } else if m.mac_cmd {
+                row_edge(ui, lay, &doc.text, at, doc.view.next_row, false)
+            } else {
+                (prev_char(&doc.text, at), true)
+            });
+        }
+        Key::ArrowRight => {
+            go = Some(if word {
+                (next_word(&doc.text, at), true)
+            } else if m.mac_cmd {
+                row_edge(ui, lay, &doc.text, at, doc.view.next_row, true)
+            } else {
+                (next_char(&doc.text, at), true)
+            });
+        }
+        Key::ArrowUp | Key::ArrowDown if m.command => go = Some((if key == Key::ArrowUp { 0 } else { len }, false)),
+        Key::ArrowUp | Key::ArrowDown => {
+            let (c, next_row, h) = step_row(ui, lay, &doc.text, at, doc.view.next_row, doc.view.h_pos, key == Key::ArrowDown);
+            doc.view.h_pos = h;
+            keep_h = true;
+            go = Some((c, next_row));
+        }
+        Key::PageUp | Key::PageDown => {
+            let down = key == Key::PageDown;
+            let rows = ((view_h / lay.line_h) as usize).saturating_sub(1).max(1);
+            let (mut c, mut next_row, mut h) = (at, doc.view.next_row, doc.view.h_pos);
+            for _ in 0..rows {
+                let step = step_row(ui, lay, &doc.text, c, next_row, h, down);
+                (c, next_row, h) = step;
+            }
+            doc.view.h_pos = h;
+            keep_h = true;
+            let shift_by = rows as f32 * lay.line_h;
+            doc.view.dy += if down { shift_by } else { -shift_by };
+            go = Some((c, next_row));
+        }
+        Key::Home if m.command => go = Some((0, false)),
+        Key::End if m.command => go = Some((len, false)),
+        Key::Home => go = Some(row_edge(ui, lay, &doc.text, at, doc.view.next_row, false)),
+        Key::End => go = Some(row_edge(ui, lay, &doc.text, at, doc.view.next_row, true)),
+        Key::Backspace => {
+            let range = if s0 < s1 {
+                s0..s1
+            } else if word {
+                prev_word(&doc.text, at)..at
+            } else if m.mac_cmd {
+                doc.text.line_start(doc.text.line_of(at))..at
+            } else {
+                prev_char(&doc.text, at)..at
+            };
+            doc.edit(range, "", EditKind::Erase, now);
+        }
+        Key::Delete if !(shift && !mac) => {
+            let range = if s0 < s1 {
+                s0..s1
+            } else if word {
+                at..next_word(&doc.text, at)
+            } else if m.mac_cmd {
+                at..doc.text.line_end(doc.text.line_of(at))
+            } else {
+                at..next_char(&doc.text, at)
+            };
+            doc.edit(range, "", EditKind::Erase, now);
+        }
+        Key::Enter => {
+            doc.edit(s0..s1, "\n", EditKind::Other, now);
+        }
+        Key::Tab => {
+            let l0 = doc.text.line_of(s0);
+            let mut l1 = doc.text.line_of(s1);
+            if l1 > l0 && s1 == doc.text.line_start(l1) {
+                l1 -= 1;
+            }
+            if l1 > l0 || shift {
+                let a = doc.text.line_start(l0);
+                let b = doc.text.line_end(l1);
+                let old = doc.text[a..b].to_owned();
+                let new = old
+                    .split('\n')
+                    .map(|line| if shift { unindent(line, tab_size).to_owned() } else { format!("\t{line}") })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let cursor = doc.view.cursor;
+                if new != old && !doc.edit(a..b, &new, EditKind::Other, now) {
+                    return;
+                }
+                if l1 > l0 {
+                    doc.view.anchor = a;
+                    doc.view.cursor = a + new.len();
+                    doc.view.next_row = false;
+                } else {
+                    let shrink = old.len() - new.len();
+                    let place = cursor.saturating_sub(shrink).max(a);
+                    doc.view.put(floor_boundary(&doc.text, place), false);
+                }
+            } else {
+                doc.edit(s0..s1, "\t", EditKind::Type, now);
+            }
+        }
+        _ => {}
+    }
+    if let Some((c, next_row)) = go {
+        doc.view.put(c, shift);
+        doc.view.next_row = next_row;
+        if !keep_h {
+            doc.view.h_pos = None;
+        }
+        doc.view.want(Reveal::Near);
+        doc.undo.last = None;
+    }
+}
+
+fn editor_ime(doc: &mut Doc, event: &egui::ImeEvent, now: f64) {
+    match event {
+        egui::ImeEvent::Preedit { text, .. } => {
+            if text == "\n" || text == "\r" {
+                return;
+            }
+            let live = doc.view.ime.filter(|&(_, b, v)| v == doc.text.version() && b <= doc.text.len());
+            if live.is_none() && text.is_empty() {
+                return;
+            }
+            let (a, b) = match live {
+                Some((a, b, _)) => (a, b),
+                None => {
+                    let (s0, s1) = doc.view.range();
+                    if s0 < s1 {
+                        doc.edit(s0..s1, "", EditKind::Other, now);
+                    }
+                    (doc.view.cursor, doc.view.cursor)
+                }
+            };
+            let keep = doc.undo.version == doc.text.version();
+            if !doc.text.splice(a..b, text) {
+                doc.no_room = true;
+                return;
+            }
+            if keep {
+                doc.undo.version = doc.text.version();
+            }
+            doc.view.put(a + text.len(), false);
+            doc.view.next_row = true;
+            doc.view.ime = if text.is_empty() { None } else { Some((a, a + text.len(), doc.text.version())) };
+            doc.view.want(Reveal::Near);
+        }
+        egui::ImeEvent::Commit(text) => {
+            if text == "\n" || text == "\r" {
+                return;
+            }
+            doc.drop_preedit();
+            if !text.is_empty() {
+                let (s0, s1) = doc.view.range();
+                doc.edit(s0..s1, text, EditKind::Type, now);
+            }
+        }
+        egui::ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
+            doc.drop_preedit();
+            let at = doc.view.cursor;
+            let mut a = at;
+            for _ in 0..*before_chars {
+                a = prev_char(&doc.text, a);
+            }
+            let mut b = at;
+            for _ in 0..*after_chars {
+                b = next_char(&doc.text, b);
+            }
+            doc.edit(a..b, "", EditKind::Other, now);
+        }
+        _ => {}
+    }
+}
+
+fn editor_event(ui: &egui::Ui, lay: &Lay, doc: &mut Doc, event: &egui::Event, now: f64, tab_size: usize, view_h: f32) {
+    let (s0, s1) = doc.view.range();
+    match event {
+        egui::Event::Text(t) if !t.is_empty() && t != "\n" && t != "\r" => {
+            doc.edit(s0..s1, t, EditKind::Type, now);
+        }
+        egui::Event::Paste(t) if !t.is_empty() => {
+            let t = t.replace("\r\n", "\n").replace('\0', "\u{FFFD}");
+            doc.edit(s0..s1, &t, EditKind::Other, now);
+        }
+        egui::Event::Copy if s0 < s1 => ui.ctx().copy_text(doc.text[s0..s1].to_owned()),
+        egui::Event::Cut if s0 < s1 => {
+            ui.ctx().copy_text(doc.text[s0..s1].to_owned());
+            doc.edit(s0..s1, "", EditKind::Other, now);
+        }
+        egui::Event::Key { key, pressed: true, modifiers, .. } => editor_key(ui, lay, doc, *key, *modifiers, now, tab_size, view_h),
+        egui::Event::Ime(e) => editor_ime(doc, e, now),
+        _ => {}
+    }
+}
+
+fn scroll_bar(ui: &egui::Ui, id: egui::Id, track: egui::Rect, along: f32, thumb: f32, at: f32, grab: &mut Option<f32>, p: &Palette, vertical: bool) -> Option<f32> {
+    let resp = ui.interact(track, id, Sense::click_and_drag());
+    let pick = |pos: egui::Pos2| if vertical { pos.y - track.top() } else { pos.x - track.left() };
+    let free = (along - thumb).max(1.0);
+    let thumb_at = at * free;
+    let mut out = None;
+    if let Some(pos) = resp.interact_pointer_pos() {
+        let here = pick(pos);
+        if resp.drag_started() || grab.is_none() {
+            *grab = Some(if here >= thumb_at && here <= thumb_at + thumb { here - thumb_at } else { thumb / 2.0 });
+        }
+        let offset = grab.unwrap_or(thumb / 2.0);
+        out = Some(((here - offset) / free).clamp(0.0, 1.0));
+    } else {
+        *grab = None;
+    }
+    let wide = resp.hovered() || resp.dragged() || grab.is_some();
+    let size = if wide { BAR_WIDE } else { BAR_THIN };
+    let r = if vertical {
+        egui::Rect::from_min_size(egui::pos2(track.right() - size, track.top() + thumb_at), Vec2::new(size, thumb))
+    } else {
+        egui::Rect::from_min_size(egui::pos2(track.left() + thumb_at, track.bottom() - size), Vec2::new(thumb, size))
+    };
+    let color = p.text_dim.gamma_multiply(if wide { 0.6 } else { 0.35 });
+    ui.painter().rect_filled(r, size / 2.0, color);
+    if wide {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+    }
+    out
+}
+
+struct TabGhost {
+    id: u64,
+    after: Option<u64>,
+    name: String,
+    start: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TabSlot {
+    Tab(usize),
+    Ghost(usize),
+}
+
+fn ease_out(t: f64) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    (1.0 - (1.0 - t).powi(3)) as f32
+}
+
+fn ease_in_out(t: f64) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    (t * t * (3.0 - 2.0 * t)) as f32
+}
+
+fn tab_slots(ids: &[u64], ghosts: &[TabGhost]) -> Vec<TabSlot> {
+    let mut slots = Vec::with_capacity(ids.len() + ghosts.len());
+    let mut placed = vec![false; ghosts.len()];
+    fn follow(after: Option<u64>, ghosts: &[TabGhost], placed: &mut [bool], slots: &mut Vec<TabSlot>) {
+        for (g, ghost) in ghosts.iter().enumerate() {
+            if !placed[g] && ghost.after == after {
+                placed[g] = true;
+                slots.push(TabSlot::Ghost(g));
+                follow(Some(ghost.id), ghosts, placed, slots);
+            }
+        }
+    }
+    follow(None, ghosts, &mut placed, &mut slots);
+    for (i, id) in ids.iter().enumerate() {
+        slots.push(TabSlot::Tab(i));
+        follow(Some(*id), ghosts, &mut placed, &mut slots);
+    }
+    for (g, done) in placed.iter().enumerate() {
+        if !done {
+            slots.push(TabSlot::Ghost(g));
+        }
+    }
+    slots
+}
+
+#[cfg(all(windows, not(test)))]
+fn animations_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| {
+        let mut on: i32 = 1;
+        let ok = unsafe { SystemParametersInfoW(0x1042, 0, (&mut on as *mut i32).cast(), 0) };
+        ok == 0 || on != 0
+    })
+}
+
+#[cfg(any(not(windows), test))]
+fn animations_wanted() -> bool {
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -3366,20 +5336,41 @@ fn fold_case(c: char) -> char {
 }
 
 fn find_matches(text: &str, needle: &str, match_case: bool) -> Vec<(usize, usize)> {
-    let fold = |c: char| if match_case { c } else { fold_case(c) };
-    let needle: Vec<char> = needle.chars().map(fold).collect();
     if needle.is_empty() {
         return Vec::new();
     }
-    let hay: Vec<char> = text.chars().map(fold).collect();
+    if match_case {
+        return text.match_indices(needle).take(FIND_LIMIT).map(|(i, m)| (i, i + m.len())).collect();
+    }
+    let want: Vec<char> = needle.chars().map(fold_case).collect();
+    let lead = want[0];
+    let ascii_lead = lead.is_ascii() && lead != 'k' && lead != 's';
+    let bytes = text.as_bytes();
     let mut found = Vec::new();
     let mut i = 0;
-    while i + needle.len() <= hay.len() && found.len() < FIND_LIMIT {
-        if hay[i..i + needle.len()] == needle[..] {
-            found.push((i, i + needle.len()));
-            i += needle.len();
-        } else {
+    while i < bytes.len() && found.len() < FIND_LIMIT {
+        let b = bytes[i];
+        if ascii_lead && b < 0x80 && b.to_ascii_lowercase() as char != lead {
             i += 1;
+            continue;
+        }
+        let mut end = i;
+        let mut hit = true;
+        let mut chars = text[i..].char_indices();
+        for &w in &want {
+            match chars.next() {
+                Some((k, c)) if fold_case(c) == w => end = i + k + c.len_utf8(),
+                _ => {
+                    hit = false;
+                    break;
+                }
+            }
+        }
+        if hit {
+            found.push((i, end));
+            i = end;
+        } else {
+            i = next_char(text, i);
         }
     }
     found
@@ -3517,15 +5508,30 @@ fn tidy_leftovers() {
 }
 
 fn recover(docs: &[Doc]) -> std::io::Result<Vec<PathBuf>> {
+    write_copies(&recovery_copies(docs)?)
+}
+
+fn recovery_copies(docs: &[Doc]) -> std::io::Result<Vec<(PathBuf, Vec<u8>)>> {
     static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let started = *STARTED.get_or_init(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
-    let mut written = Vec::new();
+    let mut copies = Vec::new();
     for (n, doc) in docs.iter().filter(|d| d.dirty() && !d.text.is_empty()).enumerate() {
         let name = doc.name();
         let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let file = recovered_dir().join(format!("{stem} {started}-{}-{n}.txt", std::process::id()));
-        write_private(&file, doc.text.as_bytes())?;
-        written.push(file);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(doc.text.len()).map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+        bytes.extend_from_slice(doc.text.as_bytes());
+        copies.push((file, bytes));
+    }
+    Ok(copies)
+}
+
+fn write_copies(copies: &[(PathBuf, Vec<u8>)]) -> std::io::Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    for (file, bytes) in copies {
+        write_private(file, bytes)?;
+        written.push(file.clone());
     }
     Ok(written)
 }
@@ -3759,6 +5765,41 @@ fn swap_portable(download: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn is_shortcut(event: &egui::Event) -> bool {
+    let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { return false };
+    match key {
+        Key::F3 => true,
+        Key::S | Key::N | Key::T | Key::F | Key::G | Key::O | Key::W => modifiers.command,
+        Key::Tab => modifiers.ctrl || modifiers.command,
+        _ => false,
+    }
+}
+
+fn split_point(events: &[egui::Event]) -> Option<usize> {
+    let acts = |e: &egui::Event| {
+        matches!(
+            e,
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Copy | egui::Event::Ime(_) | egui::Event::Key { pressed: true, .. }
+        )
+    };
+    let first = events.iter().position(acts)?;
+    if is_shortcut(&events[first]) {
+        return events[first + 1..].iter().position(acts).map(|k| first + 1 + k);
+    }
+    events.iter().position(is_shortcut)
+}
+
+const STOPS_LIMIT: u32 = 3;
+const STEADY_TIME: f64 = 10.0;
+
+fn stops_path() -> PathBuf {
+    data_dir().join("stops")
+}
+
+fn stops_in_a_row() -> u32 {
+    std::fs::read_to_string(stops_path()).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
 fn session_path() -> PathBuf {
     data_dir().join("session")
 }
@@ -3801,6 +5842,7 @@ struct Settings {
     font_size: u32,
     show_whitespace: bool,
     auto_save: bool,
+    close_with_last_tab: bool,
     tab_size: u32,
     scheme: Scheme,
     status_bar: bool,
@@ -3823,6 +5865,7 @@ impl Default for Settings {
             font_size: EDITOR_FONT_SIZE,
             show_whitespace: false,
             auto_save: false,
+            close_with_last_tab: false,
             tab_size: TAB_SIZE,
             scheme: Scheme::Windows,
             status_bar: false,
@@ -3866,6 +5909,7 @@ impl Settings {
                     "line_wrap" => settings.line_wrap = on,
                     "show_whitespace" => settings.show_whitespace = on,
                     "auto_save" => settings.auto_save = on,
+                    "close_with_last_tab" => settings.close_with_last_tab = on,
                     "status_bar" => settings.status_bar = on,
                     "match_case" => settings.match_case = on,
                     "scheme" => settings.scheme = Scheme::from_key(value),
@@ -3905,7 +5949,7 @@ impl Settings {
         write_private(
             &Self::path(),
             format!(
-                "{window}line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\nauto_save={}\ntab_size={}\nscheme={}\nstatus_bar={}\nmatch_case={}\n",
+                "{window}line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\nauto_save={}\ntab_size={}\nscheme={}\nstatus_bar={}\nmatch_case={}\nclose_with_last_tab={}\n",
                 on_off(self.line_numbers),
                 on_off(self.line_wrap),
                 on_off(self.update_check),
@@ -3923,7 +5967,8 @@ impl Settings {
                 self.tab_size,
                 self.scheme.key(),
                 on_off(self.status_bar),
-                on_off(self.match_case)
+                on_off(self.match_case),
+                on_off(self.close_with_last_tab)
             )
             .as_bytes(),
         )
@@ -3958,7 +6003,14 @@ const SESSION_HEADER: &[u8] = b"stillpad-session 2\n";
 const OLD_SESSION_HEADER: &[u8] = b"stillpad-session 1\n";
 
 fn save_session(docs: &[Doc], active: usize) -> std::io::Result<()> {
-    let mut out = SESSION_HEADER.to_vec();
+    write_session(&session_path(), &session_bytes(docs, active)?)
+}
+
+fn session_bytes(docs: &[Doc], active: usize) -> std::io::Result<Vec<u8>> {
+    let size: usize = docs.iter().map(|d| 256 + d.path.as_ref().map_or(0, |p| p.as_os_str().len() * 4) + if d.dirty() || d.path.is_none() { d.text.len() } else { 0 }).sum();
+    let mut out = Vec::new();
+    out.try_reserve_exact(SESSION_HEADER.len() + 64 + size).map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+    out.extend_from_slice(SESSION_HEADER);
     push_field(&mut out, "active", active.to_string().as_bytes());
     for doc in docs {
         push_field(&mut out, "tab", b"");
@@ -3975,15 +6027,18 @@ fn save_session(docs: &[Doc], active: usize) -> std::io::Result<()> {
         }
     }
     push_field(&mut out, "end", b"");
-    let path = session_path();
+    Ok(out)
+}
+
+fn write_session(path: &Path, out: &[u8]) -> std::io::Result<()> {
     if path.exists() {
         let backup = path.with_extension("bak");
         let _ = std::fs::remove_file(&backup);
-        if std::fs::hard_link(&path, &backup).is_err() {
+        if std::fs::hard_link(path, &backup).is_err() {
             let _ = std::fs::copy(&path, &backup);
         }
     }
-    write_private(&path, &out)
+    write_private(path, out)
 }
 
 struct SavedTab {
@@ -4132,12 +6187,17 @@ fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<O
                 let encoding = tab.encoding.or(on_disk.as_ref().map(|d| d.encoding)).unwrap_or(Encoding::Utf8);
                 Doc {
                     path: Some(p),
-                    text,
+                    text: Text::new(text),
                     saved_text,
+                    view: View::new(),
+                    undo: Undo::default(),
+                    same: std::cell::Cell::new(((0, 0), false)),
                     crlf: tab.crlf,
                     encoding,
                     stamp,
                     gone,
+                    emptied: false,
+                    no_room: false,
                     disk_unknown,
                     disk_hash,
                     mixed_eol: false,
@@ -4148,7 +6208,7 @@ fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<O
             }
             (None, Some(text)) => {
                 let mut doc = Doc::new(id);
-                doc.text = text;
+                doc.text = Text::new(text);
                 doc.crlf = tab.crlf;
                 doc.encoding = tab.encoding.unwrap_or(Encoding::Utf8);
                 doc
@@ -4335,6 +6395,8 @@ unsafe extern "system" {
 
 #[cfg(windows)]
 unsafe extern "system" {
+    #[cfg(not(test))]
+    fn SystemParametersInfoW(action: u32, param: u32, value: *mut std::ffi::c_void, flags: u32) -> i32;
     fn GetActiveWindow() -> isize;
     fn GetWindow(window: isize, relation: u32) -> isize;
     fn GetModuleHandleW(name: *const u16) -> isize;
@@ -4612,10 +6674,15 @@ mod tests {
                 path: self.path.clone(),
                 text: self.text.clone(),
                 saved_text: self.saved_text.clone(),
+                view: self.view,
+                undo: self.undo.clone(),
+                same: std::cell::Cell::new(((0, 0), false)),
                 crlf: self.crlf,
                 encoding: self.encoding,
                 stamp: self.stamp,
                 gone: self.gone,
+                emptied: self.emptied,
+                no_room: self.no_room,
                 disk_unknown: self.disk_unknown,
                 disk_hash: self.disk_hash,
                 mixed_eol: self.mixed_eol,
@@ -4631,7 +6698,7 @@ mod tests {
     }
 
     fn texts(app: &Stillpad) -> Vec<String> {
-        app.docs.iter().map(|d| d.text.clone()).collect()
+        app.docs.iter().map(|d| d.text.to_string()).collect()
     }
 
     fn round_trip(dir: &Path, name: &str, bytes: &[u8], expect: Encoding) {
@@ -5054,6 +7121,7 @@ mod tests {
         let f = dir.join("incoming.txt");
         std::fs::write(&f, "arriving").unwrap();
         let mut app = app(Vec::new(), false);
+        app.settings.close_with_last_tab = true;
         app.incoming.lock().unwrap().as_mut().unwrap().push(vec![f.clone()]);
         app.docs[0].text = "x".into();
         app.remove_tab(0);
@@ -5205,7 +7273,7 @@ mod tests {
         app.touch();
         app.flush_session();
         app.save_session_now();
-        eframe::App::on_exit(&mut app);
+        eframe::App::on_exit(&mut app, None);
         let mut next = 0;
         let (docs, _, _) = load_session(&mut next).unwrap().unwrap();
         assert_eq!(docs[0].text, "newest");
@@ -5304,7 +7372,7 @@ mod tests {
                 .into_iter()
                 .map(|d| {
                     let dirty = d.dirty();
-                    (d.path, d.text, dirty)
+                    (d.path, d.text.to_string(), dirty)
                 })
                 .collect(),
             None => Vec::new(),
@@ -5327,7 +7395,7 @@ mod tests {
     }
 
     fn snapshot(app: &Stillpad) -> Vec<(Option<PathBuf>, String, bool, bool, &'static str)> {
-        app.docs.iter().map(|d| (d.path.clone(), d.text.clone(), d.dirty(), d.crlf, d.encoding.key())).collect()
+        app.docs.iter().map(|d| (d.path.clone(), d.text.to_string(), d.dirty(), d.crlf, d.encoding.key())).collect()
     }
 
     #[test]
@@ -5360,6 +7428,7 @@ mod tests {
         let backup = std::fs::read(session_path().with_extension("bak")).unwrap();
         let ctx = egui::Context::default();
         let mut app = app(Vec::new(), false);
+        app.settings.close_with_last_tab = true;
         app.docs[0].text = "typed in the second window".into();
         app.touch();
         tick(&mut app, &ctx, true, false);
@@ -5369,7 +7438,7 @@ mod tests {
         app.new_tab();
         app.docs[1].text = "more".into();
         assert!(tick(&mut app, &ctx, true, true).contains(&ViewportCommand::CancelClose));
-        eframe::App::on_exit(&mut app);
+        eframe::App::on_exit(&mut app, None);
         app.remove_tab(1);
         app.remove_tab(0);
         assert!(app.quit);
@@ -5382,14 +7451,14 @@ mod tests {
         sandbox("exit-unseen");
         let mut first = app(Vec::new(), true);
         first.docs[0].text = "typed just before the exit".into();
-        eframe::App::on_exit(&mut first);
+        eframe::App::on_exit(&mut first, None);
         assert_eq!(kept(), vec![(None, "typed just before the exit".to_owned(), true)]);
 
         sandbox("exit-unseen-blocked");
         let mut second = app(Vec::new(), true);
         second.docs[0].text = "nowhere else to go".into();
         block_session_writes();
-        eframe::App::on_exit(&mut second);
+        eframe::App::on_exit(&mut second, None);
         assert_eq!(recovered(), vec!["nowhere else to go"]);
     }
 
@@ -5716,6 +7785,86 @@ mod tests {
     }
 
     #[test]
+    fn closing_tabs_keep_their_place_while_they_shrink() {
+        let ghost = |id, after| TabGhost { id, after, name: String::new(), start: 0.0 };
+        let ghosts = [ghost(10, Some(2)), ghost(11, None), ghost(12, Some(10)), ghost(13, Some(99))];
+        assert_eq!(
+            tab_slots(&[1, 2, 3], &ghosts),
+            vec![TabSlot::Ghost(1), TabSlot::Tab(0), TabSlot::Tab(1), TabSlot::Ghost(0), TabSlot::Ghost(2), TabSlot::Tab(2), TabSlot::Ghost(3)]
+        );
+        assert_eq!(tab_slots(&[1], &[]), vec![TabSlot::Tab(0)]);
+        assert_eq!(ease_out(-1.0), 0.0);
+        assert_eq!(ease_out(0.0), 0.0);
+        assert_eq!(ease_out(1.0), 1.0);
+        assert_eq!(ease_out(5.0), 1.0);
+        assert_eq!(ease_in_out(-1.0), 0.0);
+        assert_eq!(ease_in_out(0.5), 0.5);
+        assert_eq!(ease_in_out(1.0), 1.0);
+        assert_eq!(ease_in_out(5.0), 1.0);
+    }
+
+    #[test]
+    fn opening_and_closing_tabs_animate_then_settle() {
+        sandbox("tab-animation");
+        let mut app = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut app);
+        app.new_tab();
+        let born = app.docs[1].id;
+        screen.show(&mut app, Vec::new(), Modifiers::NONE);
+        assert_eq!(app.tab_born.contains_key(&born), animations_wanted(), "the new tab didn't grow in");
+        screen.settle(&mut app);
+        assert!(app.tab_born.is_empty() && app.tab_ghosts.is_empty(), "the animation never finished");
+        app.request_close_tab(1);
+        screen.show(&mut app, Vec::new(), Modifiers::NONE);
+        assert_eq!(app.tab_ghosts.iter().any(|g| g.id == born), animations_wanted(), "the closed tab didn't shrink away");
+        assert_eq!(app.docs.len(), 1);
+        screen.settle(&mut app);
+        assert!(app.tab_born.is_empty() && app.tab_ghosts.is_empty(), "a closed tab was left behind");
+        for _ in 0..5 {
+            screen.press(&mut app, command(), Key::N);
+        }
+        screen.press(&mut app, command(), Key::W);
+        screen.settle(&mut app);
+        assert_eq!(app.docs.len(), 5);
+        assert!(app.tab_born.is_empty() && app.tab_ghosts.is_empty());
+    }
+
+    #[test]
+    fn closing_the_last_tab_leaves_a_blank_tab_and_stillpad_open() {
+        let dir = sandbox("last-tab-blank");
+        let f = dir.join("notes.txt");
+        std::fs::write(&f, "saved").unwrap();
+        let mut one = app(vec![f.clone()], true);
+        assert!(!one.settings.close_with_last_tab, "closing the last tab should keep Stillpad open by default");
+        let old = one.docs[0].id;
+        one.request_close_tab(0);
+        assert!(!one.quit && !one.allow_close);
+        assert_eq!(one.docs.len(), 1);
+        assert!(one.docs[0].is_blank(), "the last tab should be replaced by a blank Untitled one");
+        assert_ne!(one.docs[0].id, old);
+        assert_eq!(one.incoming.lock().unwrap().as_ref().map(|q| q.len()), Some(0), "the hand-over must stay open");
+        one.save_session_now();
+        let back = app(Vec::new(), true);
+        assert_eq!(back.docs.len(), 1);
+        assert!(back.docs[0].is_blank(), "the closed file came back after a restart");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "saved");
+    }
+
+    #[test]
+    fn the_last_tab_with_unsaved_text_still_asks_before_it_is_replaced() {
+        sandbox("last-tab-asks");
+        let mut app = app(Vec::new(), true);
+        app.docs[0].text = "only copy".into();
+        let id = app.docs[0].id;
+        app.request_close_tab(0);
+        assert_eq!(app.asking, Some(id), "closing unsaved text must ask first");
+        assert_eq!(app.docs[0].text, "only copy");
+        app.settings.close_with_last_tab = true;
+        app.settings.save().unwrap();
+        assert!(Settings::load().close_with_last_tab, "the setting wasn't kept");
+    }
+
+    #[test]
     fn closing_the_last_tab_starts_fresh_next_time() {
         sandbox("last-tab-clears");
         let mut a = Doc::new(1);
@@ -5725,6 +7874,7 @@ mod tests {
         save_session(&[a.clone_for_test(), b.clone_for_test()], 0).unwrap();
         save_session(&[a, b], 0).unwrap();
         let mut first = app(Vec::new(), true);
+        first.settings.close_with_last_tab = true;
         assert_eq!(texts(&first), vec!["old one", "old two"]);
         first.remove_tab(0);
         assert!(!first.quit);
@@ -5733,7 +7883,7 @@ mod tests {
         assert!(first.quit && first.allow_close);
         let ctx = egui::Context::default();
         tick(&mut first, &ctx, false, true);
-        eframe::App::on_exit(&mut first);
+        eframe::App::on_exit(&mut first, None);
         assert!(!session_path().exists() && !session_path().with_extension("bak").exists(), "closed tabs were kept after all");
         let second = app(Vec::new(), true);
         assert_eq!(texts(&second), vec![""]);
@@ -5939,7 +8089,7 @@ mod tests {
         tick(&mut app, &ctx, true, false);
         tick(&mut app, &ctx, false, false);
         assert!(tick(&mut app, &ctx, true, true).contains(&ViewportCommand::CancelClose), "it closed with text it could not keep");
-        eframe::App::on_exit(&mut app);
+        eframe::App::on_exit(&mut app, None);
         assert_eq!(std::fs::read_to_string(session_path().join("marker")).unwrap(), "still here");
         assert_eq!(recovered(), vec!["typed anyway"]);
     }
@@ -5991,6 +8141,7 @@ mod tests {
     fn closing_the_last_tab_of_a_window_without_a_session_leaves_no_crash_copy() {
         sandbox("alone-last-tab");
         let mut app = app(Vec::new(), false);
+        app.settings.close_with_last_tab = true;
         app.docs[0].text = "typed, then thrown away".into();
         app.touch();
         app.flush_session();
@@ -5999,7 +8150,7 @@ mod tests {
         assert!(app.quit);
         let ctx = egui::Context::default();
         tick(&mut app, &ctx, true, true);
-        eframe::App::on_exit(&mut app);
+        eframe::App::on_exit(&mut app, None);
         assert!(recovered().is_empty(), "text the user threw away was left in Recovered");
     }
 
@@ -6204,13 +8355,20 @@ mod tests {
         }
 
         fn show(&mut self, app: &mut Stillpad, events: Vec<egui::Event>, modifiers: Modifiers) {
+            self.output(app, events, modifiers);
+        }
+
+        fn output(&mut self, app: &mut Stillpad, events: Vec<egui::Event>, modifiers: Modifiers) -> egui::PlatformOutput {
             self.time += 0.1;
             let mut raw = window_state(true, false);
             raw.time = Some(self.time);
             raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0)));
             raw.events = std::iter::once(egui::Event::ModifiersChanged(modifiers)).chain(events).collect();
             let mut frame = eframe::Frame::_new_kittest();
-            self.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame)).drop_without_applying_deltas();
+            let mut out = self.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            let platform = std::mem::take(&mut out.platform_output);
+            out.drop_without_applying_deltas();
+            platform
         }
 
         fn settle(&mut self, app: &mut Stillpad) {
@@ -6612,6 +8770,7 @@ mod tests {
     fn closing_the_last_tab_keeps_the_window_place() {
         sandbox("place-last-tab");
         let mut app = app(Vec::new(), true);
+        app.settings.close_with_last_tab = true;
         let ctx = egui::Context::default();
         place_tick(&mut app, &ctx, 100.0, 100.0, false);
         place_tick(&mut app, &ctx, -900.0, 50.0, false);
@@ -6892,20 +9051,20 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn finding_ignores_case_and_counts_characters() {
-        assert_eq!(find_matches("Héllo héllo HÉLLO", "héllo", false), vec![(0, 5), (6, 11), (12, 17)]);
-        assert_eq!(find_matches("Héllo héllo HÉLLO", "héllo", true), vec![(6, 11)]);
+    fn finding_ignores_case_and_gives_byte_places() {
+        assert_eq!(find_matches("Héllo héllo HÉLLO", "héllo", false), vec![(0, 6), (7, 13), (14, 20)]);
+        assert_eq!(find_matches("Héllo héllo HÉLLO", "héllo", true), vec![(7, 13)]);
         assert_eq!(find_matches("aaaa", "aa", false), vec![(0, 2), (2, 4)]);
-        assert_eq!(find_matches("😀ab ab", "AB", false), vec![(1, 3), (4, 6)]);
+        assert_eq!(find_matches("😀ab ab", "AB", false), vec![(4, 6), (7, 9)]);
+        assert_eq!(find_matches("Kelvin \u{212A}elvin", "kelvin", false), vec![(0, 6), (7, 15)]);
+        assert_eq!(find_matches("long \u{17F} S s", "s", false).len(), 2);
         assert!(find_matches("😀ab ab", "AB", true).is_empty());
         assert!(find_matches("anything", "", false).is_empty());
         assert!(find_matches("short", "longer than it", false).is_empty());
     }
 
-    fn selection_of(screen: &Screen, app: &Stillpad) -> Option<(usize, usize)> {
-        let state = egui::TextEdit::load_state(&screen.ctx, editor_of(app).unwrap())?;
-        let [a, b] = state.cursor.char_range()?.sorted_cursors();
-        Some((a.index.0, b.index.0))
+    fn selection_of(_screen: &Screen, app: &Stillpad) -> Option<(usize, usize)> {
+        Some(app.docs[app.active].view.range())
     }
 
     #[test]
@@ -6967,11 +9126,10 @@ mod tests {
         assert!(app.find_open, "a question hides the find box but doesn't close it");
     }
 
-    fn select(screen: &Screen, app: &Stillpad, start: usize, end: usize) {
-        let id = editor_of(app).unwrap();
-        let mut state = egui::TextEdit::load_state(&screen.ctx, id).unwrap_or_default();
-        state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(start), egui::text::CCursor::new(end))));
-        state.store(&screen.ctx, id);
+    fn select(_screen: &Screen, app: &mut Stillpad, start: usize, end: usize) {
+        let view = &mut app.docs[app.active].view;
+        view.anchor = start;
+        view.cursor = end;
     }
 
     #[test]
@@ -7003,7 +9161,7 @@ mod tests {
         std::fs::write(&f, "one\ntwo\nthree\nfour").unwrap();
         let mut app = app(vec![f.clone()], true);
         let mut screen = Screen::new(&mut app);
-        select(&screen, &app, 5, 5);
+        select(&screen, &mut app, 5, 5);
         screen.press(&mut app, command(), Key::G);
         screen.settle(&mut app);
         assert!(app.goto_open);
@@ -7041,13 +9199,13 @@ mod tests {
         let mut screen = Screen::new(&mut app);
         assert!(!app.settings.status_bar);
         app.settings.status_bar = true;
-        select(&screen, &app, 9, 11);
+        select(&screen, &mut app, 9, 11);
         screen.settle(&mut app);
-        assert_eq!(app.counts, (3, 13));
-        assert_eq!(app.place, (2, 4), "line 2, column 4");
+        assert_eq!((app.docs[0].text.words, app.docs[0].text.chars), (3, 13));
+        assert_eq!(app.place, (2, 4, 2), "line 2, column 4, two selected");
         screen.show(&mut app, vec![egui::Event::Text("!".into())], Modifiers::NONE);
         screen.settle(&mut app);
-        assert_eq!(app.counts, (3, 12), "counts follow the text");
+        assert_eq!((app.docs[0].text.words, app.docs[0].text.chars), (3, 12), "counts follow the text");
         screen.click(&mut app, 30.0, 640.0 - STATUS_HEIGHT / 2.0);
         screen.settle(&mut app);
         assert!(app.goto_open, "clicking the line and column opens Go to line");
@@ -7176,10 +9334,7 @@ mod tests {
         std::fs::write(&f, "alpha beta alpha").unwrap();
         let mut app = app(vec![f.clone()], true);
         let mut screen = Screen::new(&mut app);
-        let id = editor_of(&app).unwrap();
-        let mut state = egui::TextEdit::load_state(&screen.ctx, id).unwrap_or_default();
-        state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(6), egui::text::CCursor::new(10))));
-        state.store(&screen.ctx, id);
+        select(&screen, &mut app, 6, 10);
         screen.press(&mut app, command(), Key::F);
         screen.settle(&mut app);
         assert_eq!(app.find_text, "beta");
@@ -7342,7 +9497,7 @@ mod tests {
         let mut app = app(vec![f.clone()], true);
         let mut screen = Screen::new(&mut app);
         screen.settle(&mut app);
-        select(&screen, &app, 400, 900);
+        select(&screen, &mut app, 400, 900);
         screen.settle(&mut app);
         changed_elsewhere(&f, b"short");
         app.files_checked_at = f64::NEG_INFINITY;
@@ -7351,7 +9506,7 @@ mod tests {
         screen.show(&mut app, vec![egui::Event::Text("x".into())], Modifiers::NONE);
         screen.settle(&mut app);
         assert_eq!(app.docs[0].text, "shortx");
-        select(&screen, &app, 400, 900);
+        select(&screen, &mut app, 400, 900);
         screen.press(&mut app, command(), Key::X);
         screen.press(&mut app, Modifiers::NONE, Key::Backspace);
         screen.press(&mut app, command(), Key::G);
@@ -7460,7 +9615,7 @@ mod tests {
         assert_eq!(app.conflict, Some(id));
         app.conflict = None;
         assert!(app.auto_paused.contains(&id));
-        app.docs[0].text = app.docs[0].saved_text.clone();
+        app.docs[0].text = "start".into();
         app.files_checked_at = f64::NEG_INFINITY;
         tick(&mut app, &ctx, true, false);
         assert_eq!(app.docs[0].text, "theirs");
@@ -7624,24 +9779,312 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "v3");
     }
 
+    fn check_text(t: &Text) {
+        let s = t.as_str();
+        assert_eq!(t.lines, line_starts(s), "line index went wrong for {s:?}");
+        assert_eq!(t.chars, s.chars().count(), "character count went wrong for {s:?}");
+        assert_eq!(t.words, s.split_whitespace().count(), "word count went wrong for {s:?}");
+        let mut b = t.block_at(0);
+        let mut covered = vec![0usize; t.line_count()];
+        let mut walked = 0;
+        loop {
+            assert!(b.start <= b.end && b.end - b.start <= SEG_BYTES + SEG_SLACK, "{b:?}");
+            assert!(s.is_char_boundary(b.start) && s.is_char_boundary(b.end));
+            assert_eq!(t.block_at(b.start), b, "a block's own start finds another block");
+            covered[b.line] += b.end - b.start;
+            walked += 1;
+            match t.next_block(b) {
+                Some(n) => {
+                    assert_eq!(t.prev_block(n), Some(b), "walking back doesn't undo walking on");
+                    assert!(n.start > b.start || n.line > b.line);
+                    b = n;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(b.line, t.line_count() - 1);
+        for line in 0..t.line_count() {
+            assert_eq!(covered[line], t.line_end(line) - t.line_start(line), "line {line} isn't covered by its blocks once");
+        }
+        assert!(walked >= t.line_count());
+        for at in 0..=s.len() {
+            if s.is_char_boundary(at) {
+                let b = t.block_at(at);
+                assert!(b.start <= at && (at < b.end || at == b.end && (t.last_in_line(b) || b.start == b.end)), "{at} not in {b:?}");
+            }
+        }
+    }
+
     #[test]
-    fn a_file_past_the_size_limit_is_not_followed() {
-        let dir = sandbox("too-big");
+    fn the_text_keeps_its_lines_counts_and_blocks_right_through_any_edit() {
+        let pieces = ["", "a", "\n", "word ", "héllo wörld\n", "😀😀", "\t", "  ", "\n\n", "x\ny"];
+        let mut seed: u64 = 12345;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let mut t = Text::new(format!("{}\n{}\nend", "é".repeat(SEG_BYTES), "ab".repeat(SEG_BYTES * 3 / 2)));
+        check_text(&t);
+        for _ in 0..400 {
+            let len = t.len();
+            let mut a = next(len + 1);
+            let mut b = (a + next(40)).min(len);
+            while !t.is_char_boundary(a) {
+                a -= 1;
+            }
+            while !t.is_char_boundary(b) {
+                b += 1;
+            }
+            let mut with = String::new();
+            for _ in 0..next(4) {
+                with.push_str(pieces[next(pieces.len())]);
+            }
+            if next(20) == 0 {
+                with.push_str(&"z".repeat(SEG_BYTES + next(3)));
+            }
+            let before = t.version();
+            let mut want = t.as_str().to_owned();
+            want.replace_range(a..b, &with);
+            t.splice(a..b, &with);
+            assert_eq!(t.as_str(), want);
+            assert_ne!(t.version(), before);
+            check_text(&t);
+        }
+        for exact in [0, 1, SEG_BYTES - 1, SEG_BYTES, SEG_BYTES + 1, SEG_BYTES * 2, SEG_BYTES * 3] {
+            check_text(&Text::new("q".repeat(exact)));
+            check_text(&Text::new(format!("{}\n", "q".repeat(exact))));
+            check_text(&Text::new(format!("{}\nend", "🙂".repeat(exact / 4))));
+            check_text(&Text::new(format!("{} {}", "q".repeat(exact), "w ".repeat(exact))));
+        }
+        let spaced = Text::new("word ".repeat(2000));
+        let mut b = spaced.block_at(0);
+        while let Some(n) = spaced.next_block(b) {
+            assert!(spaced[..n.start].ends_with(' '), "a long line was cut in the middle of a word at {}", n.start);
+            b = n;
+        }
+    }
+
+    #[test]
+    fn counting_words_matches_splitting_on_whitespace() {
+        for s in ["", " ", "a", " a ", "a b", "a\u{a0}b", "a\u{2003}b c", "😀 ok\tthen\nnext", "x\u{85}y", "日本語 テキスト"] {
+            assert_eq!(count_words(s), s.split_whitespace().count(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn undo_joins_typing_and_takes_back_exactly_what_was_done() {
+        let mut doc = Doc::new(1);
+        for (i, c) in ["a", "b", "c"].iter().enumerate() {
+            let at = doc.view.cursor;
+            doc.edit(at..at, c, EditKind::Type, i as f64 * 0.2);
+        }
+        doc.edit(3..3, " later", EditKind::Type, 10.0);
+        assert_eq!(doc.text, "abc later");
+        assert!(doc.undo_step(false));
+        assert_eq!(doc.text, "abc");
+        assert_eq!(doc.view.cursor, 3);
+        assert!(doc.undo_step(false));
+        assert_eq!(doc.text, "", "quick typing should come back as one step");
+        assert!(!doc.undo_step(false));
+        assert!(doc.undo_step(true));
+        assert!(doc.undo_step(true));
+        assert_eq!(doc.text, "abc later");
+        assert!(!doc.undo_step(true));
+        doc.view.put(9, false);
+        for i in 0..3 {
+            let at = doc.view.cursor;
+            doc.edit(prev_char(&doc.text, at)..at, "", EditKind::Erase, 20.0 + i as f64 * 0.1);
+        }
+        assert_eq!(doc.text, "abc la");
+        doc.view.put(0, false);
+        doc.edit(0..1, "", EditKind::Erase, 30.0);
+        doc.edit(0..1, "", EditKind::Erase, 30.1);
+        assert_eq!(doc.text, "c la");
+        assert!(doc.undo_step(false));
+        assert_eq!(doc.text, "abc la", "forward deletes should come back as one step");
+        assert!(doc.undo_step(false));
+        assert_eq!(doc.text, "abc later", "backspaces should come back as one step");
+        doc.edit(0..0, "new ", EditKind::Other, 40.0);
+        assert!(!doc.undo_step(true), "a new change should drop what could be redone");
+    }
+
+    #[test]
+    fn undo_never_applies_to_text_that_was_replaced_from_outside() {
+        let mut doc = Doc::new(1);
+        doc.edit(0..0, "typed", EditKind::Type, 0.0);
+        doc.text = "reloaded from disk".into();
+        assert!(!doc.undo_step(false));
+        assert_eq!(doc.text, "reloaded from disk");
+        doc.edit(0..0, "x", EditKind::Type, 5.0);
+        assert!(doc.undo_step(false));
+        assert_eq!(doc.text, "reloaded from disk");
+    }
+
+    #[test]
+    fn undo_lets_go_of_old_steps_past_its_memory_but_keeps_the_newest() {
+        let mut doc = Doc::new(1);
+        let chunk = "y".repeat(UNDO_KEEP / 4);
+        for i in 0..6 {
+            let end = doc.text.len();
+            doc.edit(end..end, &chunk, EditKind::Other, i as f64 * 10.0);
+        }
+        assert!(doc.undo.bytes <= UNDO_KEEP);
+        assert!(doc.undo.done.len() < 6);
+        let huge = "z".repeat(UNDO_KEEP * 2);
+        let end = doc.text.len();
+        doc.edit(end..end, &huge, EditKind::Other, 100.0);
+        assert_eq!(doc.undo.done.len(), 1, "the newest step must stay even when it's over the limit");
+        assert!(doc.undo_step(false));
+        assert_eq!(doc.text.len(), chunk.len() * 6);
+    }
+
+    #[test]
+    fn line_endings_turn_into_newlines_in_place_and_lone_returns_stay() {
+        assert_eq!(crlf_to_lf("a\r\nb\r\n".into()), "a\nb\n");
+        assert_eq!(crlf_to_lf("a\rb\r\r\nc\r".into()), "a\rb\r\nc\r");
+        assert_eq!(crlf_to_lf("é\r\n😀".into()), "é\n😀");
+        assert!(decode(vec![0xEF, 0xBB, 0xBF, b'h', b'i']).unwrap() == ("hi".to_owned(), Encoding::Utf8Bom));
+        assert!(decode(vec![b'c', 0xE9]).unwrap() == ("cé".to_owned(), Encoding::Ansi));
+    }
+
+    #[test]
+    fn keys_move_select_indent_and_undo_in_the_text() {
+        let dir = sandbox("editor-keys");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "    indented line\nsecond word here\nthird").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        let at = |app: &Stillpad| app.docs[0].view.cursor;
+        let shift = Modifiers { shift: true, ..Modifiers::NONE };
+        let word = if cfg!(target_os = "macos") { Modifiers { alt: true, ..Modifiers::NONE } } else { Modifiers { ctrl: true, command: true, ..Modifiers::NONE } };
+        select(&screen, &mut app, 10, 10);
+        screen.press(&mut app, Modifiers::NONE, Key::Home);
+        assert_eq!(at(&app), 4, "Home goes to the start of the words first");
+        screen.press(&mut app, Modifiers::NONE, Key::Home);
+        assert_eq!(at(&app), 0, "then to the very start");
+        screen.press(&mut app, Modifiers::NONE, Key::End);
+        assert_eq!(at(&app), 17);
+        screen.press(&mut app, Modifiers::NONE, Key::ArrowDown);
+        assert_eq!(at(&app), 34, "down keeps to the end of a shorter line");
+        screen.press(&mut app, Modifiers::NONE, Key::ArrowDown);
+        assert_eq!(at(&app), 40);
+        screen.press(&mut app, Modifiers::NONE, Key::ArrowUp);
+        screen.press(&mut app, Modifiers::NONE, Key::ArrowUp);
+        assert_eq!(at(&app), 17, "up and down remember the column they started in");
+        select(&screen, &mut app, 18, 18);
+        screen.press(&mut app, word, Key::ArrowRight);
+        assert_eq!(at(&app), if cfg!(target_os = "macos") { 24 } else { 25 });
+        select(&screen, &mut app, 29, 29);
+        screen.press(&mut app, Modifiers { shift: true, ..word }, Key::ArrowLeft);
+        assert_eq!(app.docs[0].view.range(), (25, 29));
+        screen.show(&mut app, vec![egui::Event::Text("phrase".into())], Modifiers::NONE);
+        assert_eq!(app.docs[0].text, "    indented line\nsecond phrase here\nthird");
+        select(&screen, &mut app, 20, 38);
+        screen.press(&mut app, Modifiers::NONE, Key::Tab);
+        assert_eq!(app.docs[0].text, "    indented line\n\tsecond phrase here\n\tthird", "Tab indents every chosen line");
+        screen.press(&mut app, shift, Key::Tab);
+        screen.press(&mut app, shift, Key::Tab);
+        assert_eq!(app.docs[0].text, "    indented line\nsecond phrase here\nthird");
+        select(&screen, &mut app, 0, 0);
+        screen.press(&mut app, shift, Key::Tab);
+        assert_eq!(app.docs[0].text, "indented line\nsecond phrase here\nthird", "Shift+Tab takes out one indent");
+        screen.press(&mut app, command(), Key::A);
+        assert_eq!(app.docs[0].view.range(), (0, app.docs[0].text.len()));
+        screen.press(&mut app, Modifiers::NONE, Key::Delete);
+        assert_eq!(app.docs[0].text, "");
+        for _ in 0..5 {
+            screen.press(&mut app, command(), Key::Z);
+        }
+        assert_eq!(app.docs[0].text, "    indented line\nsecond word here\nthird");
+        assert!(!app.docs[0].dirty());
+        screen.press(&mut app, Modifiers { shift: true, ..command() }, Key::Z);
+        assert_eq!(app.docs[0].text, "    indented line\nsecond phrase here\nthird");
+        select(&screen, &mut app, 6, 6);
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        assert_eq!(app.docs[0].text, "    in\ndented line\nsecond phrase here\nthird");
+        assert_eq!(at(&app), 7);
+        screen.press(&mut app, word, Key::Backspace);
+        assert_eq!(app.docs[0].text, "    indented line\nsecond phrase here\nthird", "Ctrl+Backspace at a line start joins the lines");
+        screen.press(&mut app, word, Key::Backspace);
+        assert_eq!(app.docs[0].text, "    dented line\nsecond phrase here\nthird");
+    }
+
+    #[test]
+    fn page_keys_move_by_a_screen_and_the_view_follows() {
+        let dir = sandbox("editor-pages");
+        let f = dir.join("a.txt");
+        let text: String = (1..=500).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&f, &text).unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        screen.press(&mut app, Modifiers::NONE, Key::PageDown);
+        screen.settle(&mut app);
+        let line = app.docs[0].text.line_of(app.docs[0].view.cursor);
+        assert!(line > 10 && line < 60, "PageDown went to line {line}");
+        let top = app.docs[0].text.line_of(app.docs[0].view.top);
+        assert!(top > 5 && top <= line, "the view didn't follow: top line {top}, cursor line {line}");
+        screen.press(&mut app, Modifiers::NONE, Key::PageUp);
+        screen.settle(&mut app);
+        assert_eq!(app.docs[0].text.line_of(app.docs[0].view.cursor), 0);
+        assert_eq!(app.docs[0].view.top, 0);
+        assert_eq!(app.docs[0].view.dy, -TOP_PAD);
+    }
+
+    #[test]
+    fn typing_through_an_input_method_shows_the_draft_then_keeps_only_the_result() {
+        let dir = sandbox("editor-ime");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "ab").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        select(&screen, &mut app, 1, 1);
+        let ime = |e: egui::ImeEvent| egui::Event::Ime(e);
+        screen.show(&mut app, vec![ime(egui::ImeEvent::Preedit { text: "ni".into(), active_range_chars: None })], Modifiers::NONE);
+        assert_eq!(app.docs[0].text, "anib");
+        screen.show(&mut app, vec![ime(egui::ImeEvent::Preedit { text: "你".into(), active_range_chars: None })], Modifiers::NONE);
+        assert_eq!(app.docs[0].text, "a你b");
+        screen.show(&mut app, vec![ime(egui::ImeEvent::Commit("你好".into()))], Modifiers::NONE);
+        assert_eq!(app.docs[0].text, "a你好b");
+        assert_eq!(app.docs[0].view.cursor, 1 + "你好".len());
+        screen.press(&mut app, command(), Key::Z);
+        assert_eq!(app.docs[0].text, "ab", "undo should take back the result, and no draft is left");
+        assert!(!app.docs[0].dirty());
+    }
+
+    #[test]
+    fn copy_cut_and_paste_use_the_clipboard_and_keep_newlines_plain() {
+        let dir = sandbox("editor-clipboard");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "alpha beta").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        select(&screen, &mut app, 0, 5);
+        let out = screen.output(&mut app, vec![egui::Event::Cut], Modifiers::NONE);
+        assert!(out.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "alpha")), "cut didn't put the text on the clipboard");
+        assert_eq!(app.docs[0].text, " beta");
+        screen.show(&mut app, vec![egui::Event::Paste("one\r\ntwo".into())], Modifiers::NONE);
+        assert_eq!(app.docs[0].text, "one\ntwo beta");
+    }
+
+    #[test]
+    fn a_big_file_that_grows_is_still_followed() {
+        let dir = sandbox("grows-big");
         let f = dir.join("big.log");
         std::fs::write(&f, "small").unwrap();
         let mut app = app(vec![f.clone()], true);
         let ctx = egui::Context::default();
         tick(&mut app, &ctx, false, false);
-        let file = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
-        file.set_len(RELOAD_LIMIT + 1).unwrap();
-        drop(file);
+        let big = "a line of a log that keeps growing\n".repeat(400_000);
+        changed_elsewhere(&f, big.as_bytes());
         app.files_checked_at = f64::NEG_INFINITY;
         tick(&mut app, &ctx, false, false);
-        assert_eq!(app.docs[0].text, "small", "a file too big to follow was read anyway");
-        assert!(app.docs[0].unreadable_at.is_some());
-        let file = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
-        file.set_len(0).unwrap();
-        drop(file);
+        assert_eq!(app.docs[0].text.len(), big.len());
+        assert_eq!(app.docs[0].text.line_count(), 400_001);
+        assert!(!app.docs[0].dirty());
         changed_elsewhere(&f, b"small again");
         app.files_checked_at = f64::NEG_INFINITY;
         tick(&mut app, &ctx, false, false);
@@ -7653,7 +10096,7 @@ mod tests {
         let dir = sandbox("slow-check");
         let f = dir.join("big.log");
         let line = "2026-12-21 12:00:00 INFO something happened in the service, id=123456\r\n";
-        let text = line.repeat(16 * 1024 * 1024 / line.len());
+        let text = line.repeat((8 * 1024 * 1024 - 4096) / line.len());
         std::fs::write(&f, &text).unwrap();
         let mut app = app(vec![f.clone()], true);
         let ctx = egui::Context::default();
@@ -7672,7 +10115,8 @@ mod tests {
         quick.files_checked_at = f64::NEG_INFINITY;
         let began = quick.now();
         tick(&mut quick, &ctx, false, false);
-        assert!(quick.files_checked_at - began < 0.2, "a quick check shouldn't delay the next one");
+        let took = quick.now() - began;
+        assert!(quick.files_checked_at - began <= took * 10.0, "a quick check shouldn't delay the next one");
     }
 
     #[test]
@@ -7710,5 +10154,806 @@ mod tests {
         let back = fit_on_screen(far);
         assert!(back != far, "a place far off every screen was kept");
         assert_eq!(fit_on_screen(back), back, "a place already moved onto a screen should stay put");
+    }
+
+    fn step(screen: &mut Screen, app: &mut Stillpad, seconds: f64, events: Vec<egui::Event>, modifiers: Modifiers) -> Vec<ViewportCommand> {
+        screen.time += seconds;
+        let mut raw = window_state(true, false);
+        raw.time = Some(screen.time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        raw.events = std::iter::once(egui::Event::ModifiersChanged(modifiers)).chain(events).collect();
+        let mut frame = eframe::Frame::_new_kittest();
+        let out = screen.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+        let commands = out.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
+        out.drop_without_applying_deltas();
+        commands
+    }
+
+    fn double_click(screen: &mut Screen, app: &mut Stillpad, at: egui::Pos2) -> Vec<ViewportCommand> {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut commands = step(screen, app, 0.02, vec![egui::Event::PointerMoved(at)], Modifiers::NONE);
+        commands.extend(step(screen, app, 0.02, vec![button(true)], Modifiers::NONE));
+        commands.extend(step(screen, app, 0.02, vec![button(false)], Modifiers::NONE));
+        for _ in 0..3 {
+            commands.extend(step(screen, app, 0.02, Vec::new(), Modifiers::NONE));
+        }
+        commands.extend(step(screen, app, 0.02, vec![button(true)], Modifiers::NONE));
+        commands.extend(step(screen, app, 0.02, vec![button(false)], Modifiers::NONE));
+        for _ in 0..40 {
+            commands.extend(step(screen, app, 0.02, Vec::new(), Modifiers::NONE));
+        }
+        commands
+    }
+
+    #[test]
+    fn a_double_click_on_a_tabs_cross_never_maximises_the_window() {
+        sandbox("cross-double-click");
+        let mut app = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        let maximised = |commands: &[ViewportCommand]| commands.iter().any(|c| matches!(c, ViewportCommand::Maximized(_)));
+        let first = app.docs[0].id;
+        let cross = egui::pos2(ICON_SLOT + 1.0 + TAB_MAX_WIDTH - 18.0, 24.0);
+        let commands = double_click(&mut screen, &mut app, cross);
+        assert_ne!(app.docs[0].id, first, "the cross should have closed the only tab");
+        assert!(app.docs.len() == 1 && app.docs[0].is_blank());
+        assert!(!maximised(&commands), "the second click fell through to the bar behind the tabs and changed the window's size");
+        app.new_tab();
+        app.new_tab();
+        screen.settle(&mut app);
+        let last_cross = egui::pos2(ICON_SLOT + 1.0 + (TAB_MAX_WIDTH + 2.0) * 2.0 + TAB_MAX_WIDTH - 18.0, 24.0);
+        let commands = double_click(&mut screen, &mut app, last_cross);
+        assert!(app.docs.len() < 3, "the cross should have closed the last tab in the row");
+        assert!(!maximised(&commands), "closing the last tab in the row with a double click changed the window's size");
+        let bar = egui::pos2(ICON_SLOT + 1.0 + (TAB_MAX_WIDTH + 2.0) * 3.0 + 20.0, 20.0);
+        let tabs = app.docs.len();
+        let commands = double_click(&mut screen, &mut app, bar);
+        assert!(maximised(&commands), "a double click on the empty bar should still maximise");
+        assert_eq!(app.docs.len(), tabs);
+    }
+
+    fn key_down(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn a_big_file_opens_scrolls_and_takes_typing_quickly() {
+        let dir = sandbox("big-file");
+        let f = dir.join("huge.log");
+        let line = "2026-12-21 12:00:00 INFO something happened in the service, id=123456\r\n";
+        let count = 300_000;
+        std::fs::write(&f, line.repeat(count)).unwrap();
+        let mut app = app(vec![f.clone()], true);
+        assert!(app.errors.is_empty(), "{:?}", app.errors);
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        assert_eq!(app.docs[0].text.line_count(), count + 1);
+        screen.press(&mut app, command(), Key::End);
+        screen.settle(&mut app);
+        let end = app.docs[0].text.len();
+        assert_eq!(app.docs[0].view.cursor, end);
+        assert!(app.docs[0].view.top > end - 10_000, "the end wasn't brought into view");
+        let began = std::time::Instant::now();
+        for _ in 0..20 {
+            screen.show(&mut app, vec![egui::Event::Text("x".into())], Modifiers::NONE);
+        }
+        let took = began.elapsed().as_secs_f64();
+        assert!(app.docs[0].text.ends_with(&"x".repeat(20)));
+        assert!(took < 5.0, "typing into a big file is slow: {took} s for 20 keys");
+        screen.press(&mut app, command(), Key::Z);
+        screen.settle(&mut app);
+        assert_eq!(app.docs[0].text.len(), end);
+        assert!(!app.docs[0].dirty(), "undoing every change should leave it unchanged");
+        screen.press(&mut app, command(), Key::Home);
+        screen.settle(&mut app);
+        assert_eq!((app.docs[0].view.cursor, app.docs[0].view.top), (0, 0));
+    }
+
+    #[test]
+    fn a_file_that_grew_big_while_closed_opens_with_the_other_tabs() {
+        let dir = sandbox("big-at-start");
+        let f = dir.join("grows.log");
+        std::fs::write(&f, "small").unwrap();
+        let g = dir.join("edited.txt");
+        std::fs::write(&g, "base").unwrap();
+        let mut first = app(vec![f.clone(), g.clone()], true);
+        first.docs[1].text = "base plus mine".into();
+        first.new_tab();
+        first.docs[2].text = "unsaved note".into();
+        first.save_session_now();
+        let big = 9 * 1024 * 1024;
+        std::fs::write(&f, vec![b'x'; big]).unwrap();
+        std::fs::write(&g, vec![b'y'; big]).unwrap();
+        let second = app(Vec::new(), true);
+        let sizes: Vec<usize> = second.docs.iter().map(|d| d.text.len()).collect();
+        assert_eq!(sizes, [big, "base plus mine".len(), "unsaved note".len()], "unsaved text was lost");
+        assert!(!second.docs[0].dirty());
+        assert!(second.docs[1..].iter().all(|d| d.dirty()));
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+    }
+
+    #[test]
+    fn a_new_tab_past_the_end_of_a_full_tab_row_is_brought_into_view() {
+        sandbox("reveal-new-tab");
+        let mut app = app(Vec::new(), true);
+        for _ in 0..11 {
+            app.new_tab();
+        }
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        let row_end = 960.0 - WINDOW_BUTTON_WIDTH * 3.0 - 48.0;
+        screen.click(&mut app, row_end - 50.0, 22.0);
+        assert_eq!(app.active, 11, "the test expects the last tab at the right end of the row");
+        step(&mut screen, &mut app, 0.02, vec![key_down(Key::N, command())], command());
+        for _ in 0..60 {
+            step(&mut screen, &mut app, 0.02, Vec::new(), Modifiers::NONE);
+        }
+        assert_eq!((app.docs.len(), app.active), (13, 12));
+        screen.click(&mut app, row_end - 50.0, 22.0);
+        assert_eq!(app.active, 12, "the tab that just opened was left out of sight past the end of the row");
+        assert_eq!(app.docs.len(), 13);
+    }
+
+    #[test]
+    fn a_tab_that_is_still_growing_in_cannot_be_closed_where_it_is_not_drawn() {
+        sandbox("growing-close");
+        let mut app = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        step(&mut screen, &mut app, 0.01, vec![key_down(Key::N, command())], command());
+        step(&mut screen, &mut app, 0.01, Vec::new(), Modifiers::NONE);
+        assert_eq!(app.docs.len(), 2);
+        let cross = egui::pos2(ICON_SLOT + 1.0 + TAB_MAX_WIDTH + 2.0 + TAB_MAX_WIDTH - 18.0, 30.0);
+        let button = |pressed| egui::Event::PointerButton { pos: cross, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        step(&mut screen, &mut app, 0.01, vec![egui::Event::PointerMoved(cross)], Modifiers::NONE);
+        step(&mut screen, &mut app, 0.01, vec![button(true)], Modifiers::NONE);
+        step(&mut screen, &mut app, 0.01, vec![button(false)], Modifiers::NONE);
+        step(&mut screen, &mut app, 0.01, Vec::new(), Modifiers::NONE);
+        assert_eq!(app.docs.len(), 2, "a click on the empty tab bar closed the tab that was still growing in");
+        screen.settle(&mut app);
+        screen.click(&mut app, cross.x, 24.0);
+        assert_eq!(app.docs.len(), 1, "once the tab has grown in, its cross must work");
+    }
+
+    #[test]
+    fn closing_a_tab_whose_file_has_just_been_deleted_asks_first() {
+        for last_tab_closes in [false, true] {
+            let dir = sandbox("close-just-deleted");
+            let f = dir.join("only.txt");
+            std::fs::write(&f, "the only copy").unwrap();
+            let mut app = app(vec![f.clone()], true);
+            app.settings.close_with_last_tab = last_tab_closes;
+            let id = app.docs[0].id;
+            std::fs::remove_file(&f).unwrap();
+            app.request_close_tab(0);
+            assert_eq!(app.asking, Some(id), "the tab closed without a question, and its text was the last copy");
+            assert_eq!(texts(&app), vec!["the only copy"]);
+            assert!(!app.quit && !app.allow_close);
+            app.save_session_now();
+            assert_eq!(kept(), vec![(Some(f.clone()), "the only copy".to_owned(), true)]);
+            app.new_tab();
+            app.asking = None;
+            app.request_close_tab(0);
+            assert_eq!(app.asking, Some(id), "with two tabs open it closed without a question");
+        }
+    }
+
+    fn answer_dont_save(screen: &mut Screen, app: &mut Stillpad) -> bool {
+        let Some(id) = app.asking else { return false };
+        for y in (300..420).step_by(6) {
+            for x in (300..660).step_by(12) {
+                screen.click(app, x as f32, y as f32);
+                app.pending = None;
+                if app.index_of(id).is_none() {
+                    return true;
+                }
+                if app.asking.is_none() {
+                    let i = app.index_of(id).unwrap();
+                    app.request_close_tab(i);
+                    screen.settle(app);
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn dont_save_on_the_last_tab_leaves_one_blank_tab_and_stillpad_open() {
+        sandbox("last-tab-dont-save");
+        let mut app = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut app);
+        let old = app.docs[0].id;
+        app.docs[0].text = "thrown away on purpose".into();
+        app.touch();
+        app.edited_at.insert(old, 0.0);
+        app.auto_paused.insert(old);
+        screen.press(&mut app, command(), Key::W);
+        assert_eq!(app.asking, Some(old));
+        screen.settle(&mut app);
+        assert!(answer_dont_save(&mut screen, &mut app), "the Don't save button was not found");
+        assert_eq!(app.docs.len(), 1);
+        assert!(app.docs[0].is_blank() && app.docs[0].id != old);
+        assert!(!app.quit && !app.allow_close && app.asking.is_none());
+        assert!(!app.edited_at.contains_key(&old) && !app.auto_paused.contains(&old), "auto save still remembers the closed tab");
+        assert_eq!(app.incoming.lock().unwrap().as_ref().map(|q| q.len()), Some(0), "the hand-over must stay open");
+        screen.settle(&mut app);
+        assert_eq!(screen.focus(), editor_of(&app), "the keyboard should be on the new blank tab");
+        screen.show(&mut app, vec![egui::Event::Text("next note".into())], Modifiers::NONE);
+        assert_eq!(texts(&app), vec!["next note"]);
+        app.save_session_now();
+        assert_eq!(kept(), vec![(None, "next note".to_owned(), true)]);
+    }
+
+    #[test]
+    fn saving_the_last_tab_on_the_way_out_writes_the_file_then_leaves_a_blank_tab() {
+        let dir = sandbox("last-tab-save");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "old").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        app.docs[0].text = "new".into();
+        app.request_close_tab(0);
+        assert!(app.asking.is_some());
+        app.asking = None;
+        assert!(app.save(0, false, true));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+        assert!(app.docs.len() == 1 && app.docs[0].is_blank() && !app.quit);
+        assert_eq!(kept(), vec![(None, String::new(), false)], "the kept tabs should hold the blank tab straight away");
+
+        std::fs::write(&f, "old").unwrap();
+        app.open_path(&f);
+        assert_eq!(app.docs.len(), 1, "the file should take the blank tab's place");
+        app.docs[0].text = "mine".into();
+        changed_elsewhere(&f, b"theirs");
+        assert!(!app.save(0, false, true));
+        assert_eq!(app.conflict, Some(app.docs[0].id));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "theirs");
+        assert_eq!(texts(&app), vec!["mine"], "the tab must stay until the question is answered");
+    }
+
+    #[test]
+    fn the_last_tab_of_a_window_without_a_session_is_replaced_and_its_crash_copy_goes() {
+        sandbox("alone-last-tab-stays");
+        let mut app = app(Vec::new(), false);
+        app.docs[0].text = "typed, then thrown away".into();
+        app.touch();
+        app.flush_session();
+        assert_eq!(recovered(), vec!["typed, then thrown away"]);
+        app.request_close_tab(0);
+        assert!(app.asking.is_some(), "unsaved text must ask first in this window too");
+        app.asking = None;
+        app.remove_tab(0);
+        assert!(app.docs.len() == 1 && app.docs[0].is_blank() && !app.quit && !app.allow_close);
+        app.flush_session();
+        assert!(recovered().is_empty(), "a crash copy of text the user threw away was left behind");
+        assert!(!session_path().exists(), "this window must never write the kept tabs");
+        let ctx = egui::Context::default();
+        let commands = tick(&mut app, &ctx, true, true);
+        assert!(app.allow_close && !commands.iter().any(|c| matches!(c, ViewportCommand::CancelClose)));
+    }
+
+    #[test]
+    fn a_file_handed_over_after_the_last_tab_closed_takes_the_blank_tabs_place() {
+        let dir = sandbox("last-tab-then-hand-over");
+        let f = dir.join("first.txt");
+        std::fs::write(&f, "first").unwrap();
+        let g = dir.join("second.txt");
+        std::fs::write(&g, "second").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        app.request_close_tab(0);
+        assert!(app.docs[0].is_blank());
+        app.incoming.lock().unwrap().as_mut().unwrap().push(vec![g.clone()]);
+        let ctx = egui::Context::default();
+        tick(&mut app, &ctx, true, false);
+        assert_eq!(texts(&app), vec!["second"]);
+        assert!(!app.quit && !app.allow_close);
+        app.save_session_now();
+        assert_eq!(kept(), vec![(Some(g), "second".to_owned(), false)]);
+    }
+
+    fn storm(seed: u64, steps: usize) {
+        let dir = sandbox(&format!("tab-storm-{seed}"));
+        let files: Vec<PathBuf> = (0..3).map(|n| dir.join(format!("f{n}.txt"))).collect();
+        for f in &files {
+            std::fs::write(f, "on disk").unwrap();
+        }
+        let mut app = app(if seed % 2 == 0 { files } else { Vec::new() }, true);
+        let mut screen = Screen::new(&mut app);
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut typed: Vec<String> = Vec::new();
+        let mut pos = egui::pos2(100.0, 20.0);
+        let mut down = [false; 2];
+        let buttons = [egui::PointerButton::Primary, egui::PointerButton::Middle];
+        for n in 0..steps {
+            let seconds = (1 + next(40)) as f64 / 1000.0;
+            let mut events = Vec::new();
+            let mut modifiers = Modifiers::NONE;
+            if app.asking.is_some() && next(3) == 0 {
+                events.push(key_down(Key::Escape, Modifiers::NONE));
+            } else {
+                match next(16) {
+                    0..=3 => {
+                        pos = egui::pos2(next(960) as f32, next(40) as f32);
+                        events.push(egui::Event::PointerMoved(pos));
+                    }
+                    4 => {
+                        pos = egui::pos2(pos.x + next(300) as f32 - 150.0, pos.y);
+                        events.push(egui::Event::PointerMoved(pos));
+                    }
+                    5..=8 => {
+                        let which = usize::from(next(4) == 0);
+                        down[which] = !down[which];
+                        events.push(egui::Event::PointerButton { pos, button: buttons[which], pressed: down[which], modifiers: Modifiers::NONE });
+                    }
+                    9 if next(3) == 0 => {
+                        modifiers = command();
+                        events.push(key_down(Key::N, modifiers));
+                    }
+                    10 => {
+                        modifiers = command();
+                        events.push(key_down(Key::W, modifiers));
+                    }
+                    11 => {
+                        modifiers = Modifiers::CTRL;
+                        events.push(key_down(Key::Tab, modifiers));
+                    }
+                    12 => events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, if next(2) == 0 { -1.0 } else { 1.0 }),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: Modifiers::NONE,
+                    }),
+                    13 if app.asking.is_none() && next(12) == 0 => {
+                        let words = format!("<{n}>");
+                        let active = app.active;
+                        app.docs[active].text.push_str(&words);
+                        app.touch();
+                        typed.push(words);
+                    }
+                    _ => {}
+                }
+            }
+            step(&mut screen, &mut app, seconds, events, modifiers);
+            app.pending = None;
+            assert!(!app.docs.is_empty() && app.active < app.docs.len(), "seed {seed}, step {n}: the shown tab is out of range");
+            assert!(!app.quit && !app.allow_close, "seed {seed}, step {n}: Stillpad is closing");
+            assert!(app.errors.is_empty(), "seed {seed}, step {n}: {:?}", app.errors);
+            for words in &typed {
+                assert!(app.docs.iter().any(|d| d.text.contains(words)), "seed {seed}, step {n}: unsaved text {words} went without an answer");
+            }
+        }
+        for which in 0..2 {
+            if down[which] {
+                let up = egui::Event::PointerButton { pos, button: buttons[which], pressed: false, modifiers: Modifiers::NONE };
+                step(&mut screen, &mut app, 0.01, vec![up], Modifiers::NONE);
+            }
+        }
+        screen.settle(&mut app);
+        assert!(app.tab_born.is_empty() && app.tab_ghosts.is_empty(), "seed {seed}: the tab animation never finished");
+        let mut ids: Vec<u64> = app.docs.iter().map(|d| d.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), app.docs.len(), "seed {seed}: two tabs share an id");
+    }
+
+    #[test]
+    fn no_storm_of_clicks_drags_and_shortcuts_on_the_tabs_drops_unsaved_text() {
+        for seed in 1..=8 {
+            storm(seed, 2500);
+        }
+    }
+
+    #[test]
+    fn text_written_in_pieces_is_the_same_as_text_written_whole() {
+        let dir = sandbox("pieces");
+        let text = "añ€ a line\n\n\ttab — “q”\n".repeat(FEED_BYTES / 9);
+        for encoding in [Encoding::Utf8, Encoding::Utf8Bom, Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Ansi] {
+            for crlf in [true, false] {
+                let whole = if crlf { text.replace('\n', "\r\n") } else { text.clone() };
+                let want: Vec<u8> = match encoding {
+                    Encoding::Utf8 => whole.clone().into_bytes(),
+                    Encoding::Utf8Bom => [&[0xEF, 0xBB, 0xBF][..], whole.as_bytes()].concat(),
+                    Encoding::Utf16Le => [0xFF, 0xFE].into_iter().chain(whole.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+                    Encoding::Utf16Be => [0xFE, 0xFF].into_iter().chain(whole.encode_utf16().flat_map(u16::to_be_bytes)).collect(),
+                    Encoding::Ansi => whole.chars().map(|c| cp1252_byte(c).unwrap()).collect(),
+                };
+                let f = dir.join(format!("{}-{crlf}.txt", encoding.key()));
+                let mut doc = Doc::new(1);
+                doc.text = text.as_str().into();
+                doc.crlf = crlf;
+                doc.encoding = encoding;
+                assert!(doc.write(f.clone(), false).is_ok());
+                assert!(std::fs::read(&f).unwrap() == want, "{} crlf {crlf}: wrong bytes on disk", encoding.key());
+                assert_eq!(doc.disk_hash, Some(hash_bytes(&want)), "the hash of the pieces isn't the hash of the file");
+                assert!(!doc.dirty() && !doc.changed_on_disk());
+                let again = Doc::open(&f, 2).unwrap();
+                assert!(again.text == text && again.encoding == encoding && again.crlf == crlf);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_byte_anywhere_in_a_big_save_is_caught() {
+        let dir = sandbox("wrong-byte");
+        let f = dir.join("a.txt");
+        let good = vec![b'x'; FEED_BYTES * 2 + 77];
+        for at in [0, FEED_BYTES - 1, FEED_BYTES, good.len() - 1] {
+            let mut bad = good.clone();
+            bad[at] = b'y';
+            std::fs::write(&f, &bad).unwrap();
+            assert!(check_written(&f, good.as_slice()).is_err(), "byte {at}");
+        }
+        std::fs::write(&f, &good[..good.len() - 1]).unwrap();
+        assert!(check_written(&f, good.as_slice()).is_err());
+        std::fs::write(&f, &good).unwrap();
+        assert!(check_written(&f, good.as_slice()).is_ok());
+    }
+
+    #[test]
+    fn a_file_emptied_by_another_program_keeps_its_text_here() {
+        let dir = sandbox("emptied");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "the only copy").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app(vec![f.clone()], true);
+        changed_elsewhere(&f, b"");
+        app.files_checked_at = f64::NEG_INFINITY;
+        tick(&mut app, &ctx, true, false);
+        assert_eq!(app.docs[0].text, "the only copy");
+        assert!(app.docs[0].dirty(), "the kept text must count as unsaved");
+        app.session_saved_at = f64::NEG_INFINITY;
+        app.keep_session(&ctx);
+        assert_eq!(kept()[0].1, "the only copy", "the text must be in the kept tabs");
+        app.request_close_tab(0);
+        assert!(app.asking.is_some(), "closing must ask");
+        app.asking = None;
+        app.save(0, false, false);
+        assert!(app.conflict.is_some(), "saving must ask, as another program changed the file");
+        app.conflict = None;
+        changed_elsewhere(&f, b"written again");
+        app.files_checked_at = f64::NEG_INFINITY;
+        tick(&mut app, &ctx, true, false);
+        assert_eq!(app.docs[0].text, "written again", "a file being rewritten must still be followed");
+        assert!(!app.docs[0].dirty());
+    }
+
+    #[test]
+    fn a_file_emptied_just_before_closing_keeps_its_text() {
+        let dir = sandbox("emptied-close");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "the only copy").unwrap();
+        let ctx = egui::Context::default();
+        let mut first = app(vec![f.clone()], true);
+        changed_elsewhere(&f, b"");
+        tick(&mut first, &ctx, false, true);
+        assert!(first.allow_close);
+        let second = app(Vec::new(), true);
+        assert_eq!(texts(&second), ["the only copy"]);
+        assert!(second.docs[0].dirty());
+    }
+
+    #[test]
+    fn a_file_with_no_known_time_is_compared_before_it_is_written_over() {
+        let dir = sandbox("no-stamp");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "start").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        app.docs[0].stamp = None;
+        app.docs[0].text = "mine".into();
+        std::fs::write(&f, "theirs").unwrap();
+        app.save(0, false, false);
+        assert!(app.conflict.is_some(), "another program's text was written over without asking");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "theirs");
+        app.conflict = None;
+        std::fs::write(&f, "start").unwrap();
+        assert!(app.save(0, false, false));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mine");
+    }
+
+    #[test]
+    fn closing_the_last_tab_waits_for_a_copy_still_being_written() {
+        sandbox("last-tab-copy");
+        let mut app = app(Vec::new(), true);
+        app.settings.close_with_last_tab = true;
+        app.docs[0].text = "thrown away on purpose".into();
+        let bytes = session_bytes(&app.docs, 0).unwrap();
+        let path = session_path();
+        app.keeping = Some((
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                write_session(&path, &bytes).map(|_| Vec::new())
+            }),
+            true,
+        ));
+        app.remove_tab(0);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(app.quit && !session_path().exists(), "the closed tab came back");
+    }
+
+    #[test]
+    fn an_error_inside_stillpad_keeps_every_tab() {
+        let dir = sandbox("rescue");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "on disk").unwrap();
+        for stops in 1..=STOPS_LIMIT {
+            let mut broken = app(if stops == 1 { vec![f.clone()] } else { Vec::new() }, true);
+            broken.docs[0].text = "typed a moment ago".into();
+            assert!(broken.rescue(), "it should start again");
+            assert_eq!(kept()[0].1, "typed a moment ago");
+            assert_eq!(stops_in_a_row(), stops);
+        }
+        let fresh = app(Vec::new(), true);
+        assert_eq!(texts(&fresh), [""], "tabs that stop Stillpad every time must not be opened again");
+        assert!(fresh.errors.iter().any(|e| e.contains("Nothing is lost") && e.contains("a.txt")), "{:?}", fresh.errors);
+        let copies = recovered();
+        assert!(copies.iter().any(|t| t.contains("typed a moment ago")), "{copies:?}");
+        assert!(session_path().with_extension("set-aside").exists());
+        let mut fresh = fresh;
+        assert!(!fresh.rescue(), "it must not start again for ever");
+    }
+
+    #[test]
+    fn an_error_in_a_window_without_a_session_leaves_recovery_copies() {
+        sandbox("rescue-alone");
+        let mut alone = app(Vec::new(), false);
+        alone.docs[0].text = "typed here".into();
+        assert!(!alone.rescue());
+        assert!(!session_path().exists());
+        assert!(recovered().iter().any(|t| t.contains("typed here")));
+    }
+
+    #[test]
+    fn one_letter_in_a_big_text_does_not_double_its_memory() {
+        let mut t = Text::new("x".repeat(20_000_000));
+        assert!(t.splice(5..5, "y"));
+        assert!(t.s.capacity() <= 20_000_001 + ROOM_MAX);
+        let before = t.s.clone();
+        assert!(!t.make_room(usize::MAX / 2), "room was promised that can't exist");
+        assert!(t == before, "a change that can't be made must leave the text alone");
+    }
+
+    fn typed(text: &str) -> egui::Event {
+        egui::Event::Text(text.to_owned())
+    }
+
+    fn pressed(modifiers: Modifiers, key: Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn closing_frame(app: &mut Stillpad, screen: &mut Screen, events: Vec<egui::Event>) {
+        screen.time += 0.1;
+        let mut raw = window_state(true, true);
+        raw.time = Some(screen.time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        raw.events = events;
+        let mut frame = eframe::Frame::_new_kittest();
+        let out = screen.ctx.run_ui(raw, |ui| {
+            eframe::App::logic(app, ui.ctx(), &mut frame);
+            eframe::App::ui(app, ui, &mut frame);
+        });
+        out.drop_without_applying_deltas();
+        eframe::App::on_exit(app, None);
+    }
+
+    #[test]
+    fn letters_typed_just_before_closing_are_kept() {
+        sandbox("last-letters");
+        let mut first = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut first);
+        screen.show(&mut first, vec![typed("hello")], Modifiers::NONE);
+        closing_frame(&mut first, &mut screen, vec![typed(" world")]);
+        assert_eq!(texts(&app(Vec::new(), true)), ["hello world"], "the last letters were lost");
+    }
+
+    #[test]
+    fn letters_typed_just_before_closing_a_window_without_a_session_are_recovered() {
+        sandbox("last-letters-alone");
+        let mut alone = app(Vec::new(), false);
+        let mut screen = Screen::new(&mut alone);
+        closing_frame(&mut alone, &mut screen, vec![typed("late")]);
+        assert_eq!(recovered(), ["late"]);
+    }
+
+    #[test]
+    fn letters_and_shortcuts_that_arrive_together_happen_in_order() {
+        let dir = sandbox("in-order");
+        let (f, g) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&f, "").unwrap();
+        std::fs::write(&g, "other").unwrap();
+        let mut app = app(vec![g.clone(), f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        screen.show(&mut app, vec![typed("x"), pressed(command(), Key::W)], command());
+        screen.settle(&mut app);
+        assert_eq!(app.docs.len(), 2, "the tab closed without asking about the letter just typed");
+        assert!(app.asking.is_some());
+        app.asking = None;
+        app.focus_editor = true;
+        screen.settle(&mut app);
+        screen.show(&mut app, vec![typed("y"), pressed(command(), Key::S), typed("z")], command());
+        screen.settle(&mut app);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "xy", "saved without the letter typed before Ctrl+S");
+        assert_eq!(app.docs[1].text, "xyz");
+        screen.show(&mut app, vec![pressed(command(), Key::N), typed("new")], command());
+        screen.settle(&mut app);
+        assert_eq!(texts(&app), ["other", "xyz", "new"], "letters typed after Ctrl+N didn't reach the new tab");
+        assert!(app.docs[2].path.is_none());
+    }
+
+    #[test]
+    fn a_pasted_null_never_makes_a_file_stillpad_cannot_open_again() {
+        let dir = sandbox("null");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "").unwrap();
+        let mut app = app(vec![f.clone()], true);
+        let mut screen = Screen::new(&mut app);
+        screen.show(&mut app, vec![egui::Event::Paste("a\0b".to_owned())], Modifiers::NONE);
+        assert!(app.save(0, false, false));
+        assert_eq!(Doc::open(&f, 9).map(|d| d.text.to_string()), Ok("a\u{FFFD}b".to_owned()));
+    }
+
+    #[test]
+    fn an_ansi_file_that_would_read_back_as_something_else_asks_first() {
+        let dir = sandbox("ansi-trap");
+        let f = dir.join("a.txt");
+        for (start, now) in [(&b"\xE9 \xC3\xA9"[..], "\u{C3}\u{A9}"), (b"\xE9", "\u{FF}\u{FE}ab"), (b"\xE9", "\u{EF}\u{BB}\u{BF}\u{E9}")] {
+            std::fs::write(&f, start).unwrap();
+            let mut doc = Doc::open(&f, 1).unwrap();
+            assert!(doc.encoding == Encoding::Ansi);
+            doc.text = now.into();
+            assert!(matches!(doc.write(f.clone(), false), Err(WriteError::NeedsUtf8)), "{now:?} was saved as bytes that mean something else");
+            assert!(doc.write(f.clone(), true).is_ok());
+            assert_eq!(Doc::open(&f, 2).unwrap().text, now);
+        }
+    }
+
+    fn random(seed: &mut u64) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 11) as usize
+    }
+
+    #[test]
+    fn any_file_that_opens_saves_back_byte_for_byte() {
+        let dir = sandbox("any-file");
+        let f = dir.join("a.txt");
+        let parts: [&[u8]; 16] = [
+            b"a", b" ", b"\n", b"\r\n", b"\r", b"\t", b"\xE9", b"\xC3\xA9", b"\xE2\x82\xAC", b"\xF0\x9F\x98\x80", b"\xEF\xBB\xBF", b"\xFF\xFE", b"\xFE\xFF",
+            b"\x81", b"\0", b"word",
+        ];
+        let mut seed = 0x51_1199u64;
+        let (mut opened, mut refused) = (0, 0);
+        for _ in 0..600 {
+            let mut bytes = Vec::new();
+            for _ in 0..random(&mut seed) % 12 {
+                bytes.extend_from_slice(parts[random(&mut seed) % parts.len()]);
+            }
+            std::fs::write(&f, &bytes).unwrap();
+            let Ok(mut doc) = Doc::open(&f, 1) else {
+                refused += 1;
+                continue;
+            };
+            assert!(!doc.dirty());
+            if doc.mixed_eol {
+                continue;
+            }
+            opened += 1;
+            assert!(doc.write(f.clone(), false).is_ok(), "{bytes:?}");
+            assert_eq!(std::fs::read(&f).unwrap(), bytes, "saving an untouched file changed it");
+        }
+        assert!(opened > 100 && refused > 20, "{opened} opened, {refused} refused");
+    }
+
+    #[test]
+    fn damage_anywhere_in_the_kept_tabs_never_stops_stillpad() {
+        sandbox("damage");
+        let mut app = app(Vec::new(), true);
+        app.docs[0].text = "first\ntab".into();
+        app.new_tab();
+        app.docs[1].text = "sécond".into();
+        let good = session_bytes(&app.docs, 1).unwrap();
+        let mut seed = 77u64;
+        for at in 0..good.len() {
+            for _ in 0..4 {
+                let mut bad = good.clone();
+                bad[at] = random(&mut seed) as u8;
+                let _ = parse_session(&bad);
+            }
+        }
+        let _ = parse_session(b"stillpad-session 2\ntext 18446744073709551615\n");
+        assert!(parse_session(&good).is_some());
+    }
+
+    #[test]
+    fn a_kill_at_any_moment_leaves_the_file_and_the_kept_tabs_whole() {
+        const FOLDER: &str = "STILLPAD_TEST_KILL";
+        const SIZE: usize = 3_000_000;
+        if let Some(dir) = std::env::var_os(FOLDER).map(PathBuf::from) {
+            DATA.with(|d| *d.borrow_mut() = Some(dir.join("data")));
+            let mut doc = Doc::new(1);
+            for n in 0.. {
+                doc.text = if n % 2 == 0 { "a" } else { "b" }.repeat(SIZE).into();
+                assert!(doc.write(dir.join("a.txt"), false).is_ok());
+                doc.path = None;
+                save_session(std::slice::from_ref(&doc), 0).unwrap();
+            }
+        }
+        let dir = sandbox("kill");
+        std::fs::write(dir.join("a.txt"), "a".repeat(SIZE)).unwrap();
+        let mut seed = 4242u64;
+        let whole = |text: &str| text.len() == SIZE && (text.bytes().all(|b| b == b'a') || text.bytes().all(|b| b == b'b'));
+        for round in 0..12 {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::a_kill_at_any_moment_leaves_the_file_and_the_kept_tabs_whole"])
+                .env(FOLDER, &dir)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let patience = std::time::Instant::now();
+            while round == 0 && !session_path().exists() && patience.elapsed().as_secs() < 30 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60 + random(&mut seed) as u64 % 120));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            finish_swaps();
+            assert!(whole(&std::fs::read_to_string(dir.join("a.txt")).unwrap()), "round {round}: the file was left damaged");
+            if session_path().exists() {
+                let (tabs, _) = parse_session(&std::fs::read(session_path()).unwrap()).expect("the kept tabs were left damaged");
+                assert!(whole(tabs[0].text.as_deref().unwrap()));
+            }
+        }
+        assert!(session_path().exists(), "no round got as far as keeping the tabs, so this shows too little");
+    }
+
+    #[test]
+    fn a_save_cut_off_while_the_files_swap_is_finished_at_the_next_start() {
+        let dir = sandbox("swap");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "old").unwrap();
+        let first = app(vec![f.clone()], true);
+        save_session(&first.docs, 0).unwrap();
+        let new = dir.join(".a.txt.stillpad-1.tmp");
+        std::fs::write(&new, "new text").unwrap();
+        let note = data_dir().join("swap-1");
+        let noted = note_swap(&f, &new);
+        if !cfg!(windows) {
+            assert!(noted.is_none());
+            return;
+        }
+        std::fs::rename(noted.unwrap(), &note).unwrap();
+        std::fs::remove_file(&f).unwrap();
+        let next = app(Vec::new(), true);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new text", "the file stayed missing");
+        assert_eq!(texts(&next), ["new text"]);
+        assert!(next.errors.is_empty(), "{:?}", next.errors);
+        assert!(!new.exists() && !note.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_cut_off_before_the_swap_keeps_the_new_text_where_it_can_be_found() {
+        let dir = sandbox("swap-before");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "old").unwrap();
+        let new = dir.join(".a.txt.stillpad-1.tmp");
+        std::fs::write(&new, "new text").unwrap();
+        let note = note_swap(&f, &new).unwrap();
+        finish_swaps();
+        assert!(note.exists() && new.exists(), "a save still going on in another window was disturbed");
+        let old = std::time::SystemTime::now() - LEFTOVER_AGE * 2;
+        std::fs::OpenOptions::new().write(true).open(&note).unwrap().set_modified(old).unwrap();
+        finish_swaps();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "old", "the file must not be changed behind the user's back");
+        assert_eq!(recovered(), ["new text"]);
+        assert!(!note.exists() && !new.exists());
+        assert!(write_file(&f, b"later").is_ok());
+        assert!(!std::fs::read_dir(data_dir()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(SWAP_NOTE)), "a good save left its note");
     }
 }
