@@ -26,21 +26,21 @@
 
 ### Windows
 
-Download `Stillpad-installer-0.4.0.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or run `winget install stillpad`. It installs just for you, with no admin needed. The installer isn't signed yet, so if Windows says "Windows protected your PC", click **More info**, then **Run anyway**.
+Download `Stillpad-installer-0.5.0.exe` from the [latest release](https://github.com/Hoyle95/stillpad/releases/latest) and run it, or run `winget install stillpad`. It installs just for you, with no admin needed. The installer isn't signed yet, so if Windows says "Windows protected your PC", click **More info**, then **Run anyway**.
 
 The installer adds Stillpad to your PATH, so `stillpad notes.txt` works in a new terminal (you can untick this). It can also make Stillpad your default for text files, or replace Notepad everywhere. Replace Notepad is best on a PC only you use: it points Windows' Notepad at Stillpad in your own folder, so a program running as you could swap that file and gain admin rights the next time Notepad is started as admin.
 
 ### Windows portable
 
-Download `Stillpad-portable-0.4.0.exe`, put it in a folder of its own, and run it. It's one file and installs nothing. Your tabs and settings stay beside it in a `Stillpad data` folder, and nothing is written anywhere else, so it works from a USB stick. It updates itself, and deleting the folder removes it.
+Download `Stillpad-portable-0.5.0.exe`, put it in a folder of its own, and run it. It's one file and installs nothing. Your tabs and settings stay beside it in a `Stillpad data` folder, and nothing is written anywhere else, so it works from a USB stick. It updates itself, and deleting the folder removes it.
 
 ### Mac
 
-For Apple silicon or Intel Macs, macOS 11 or later. Download `Stillpad-mac-0.4.0.zip`, open it, and drag Stillpad into Applications. It isn't signed by Apple yet, so the first time, go to **System Settings**, then **Privacy & Security**, and click **Open Anyway** next to Stillpad.
+For Apple silicon or Intel Macs, macOS 11 or later. Download `Stillpad-mac-0.5.0.zip`, open it, and drag Stillpad into Applications. It isn't signed by Apple yet, so the first time, go to **System Settings**, then **Privacy & Security**, and click **Open Anyway** next to Stillpad.
 
 ### Linux
 
-Download `Stillpad-linux-x86_64-0.4.0.tar.gz`, unpack it, and run `./stillpad`. To add it to your apps menu:
+Download `Stillpad-linux-x86_64-0.5.0.tar.gz`, unpack it, and run `./stillpad`. To add it to your apps menu:
 
 ```
 cp stillpad ~/.local/bin/
