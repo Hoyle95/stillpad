@@ -1,6 +1,6 @@
 # Changelog
 
-## Next
+## 0.5.0 (2026-12-21)
 
 - A new text area, written for Stillpad. It lays out only what is on screen, so files of hundreds of megabytes open in seconds and stay quick to scroll and type in. There is no size limit; a file too big for the free memory gets a message instead of a crash.
 - Undo now keeps each change, not a copy of the whole text, and joins quick typing into one step. Page Up and Page Down work.
