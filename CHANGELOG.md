@@ -1,5 +1,16 @@
 # Changelog
 
+## Next
+
+- When another program changes a file you have open, Stillpad shows the new version within a second, even while you're in another window. Tabs with unsaved changes are never replaced: saving them still asks first.
+- Stillpad opens where you left it, at the same size, and maximised if it was. If that place is no longer on a screen, it opens on the nearest one.
+- Fixed a crash when Find was open and you closed another tab with unsaved changes.
+- Undo can no longer bring back an older version of a file that another program has changed, so it can't be saved over the newer one without asking.
+- Changes made by other programs are noticed even on USB sticks and SD cards, where file times only move every 2 seconds.
+- If Stillpad can't read its settings when it starts, it now leaves the settings file alone instead of replacing it with the defaults.
+- A file that is replaced by a folder of the same name now counts as unsaved, so closing its tab asks first.
+- Very large files that keep changing no longer slow Stillpad down.
+
 ## 0.4.0 (2026-12-20)
 
 - A new logo: the same three stones, now shaded. The small stones at the top left, and the icons in the taskbar and Alt+Tab, are drawn smoothly at any display scaling.

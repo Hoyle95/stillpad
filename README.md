@@ -55,6 +55,8 @@ On Mac and Linux, Stillpad tells you when there's an update and opens the downlo
 - Tabs: drag them to reorder, scroll over them to switch, or drag files onto the window
 - Your tabs come back when you reopen it, unsaved text included, even after a crash
 - Asks before closing unsaved work, or saving over a file another program has changed
+- A file changed by another program updates by itself, unless you have unsaved changes in it
+- Opens where you left it, at the same size
 - Keeps each file's line endings
 - Find, with every match highlighted, and Go to line
 - Twelve themes, light and dark
