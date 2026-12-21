@@ -2150,6 +2150,11 @@ impl Stillpad {
             self.active = (self.active + 1) % self.docs.len();
             self.focus_editor = true;
         }
+        if cfg!(target_os = "macos") {
+            for m in [Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT] {
+                ctx.input_mut(|i| i.consume_key(m, Key::Tab));
+            }
+        }
         if pressed(ctrl(Key::S)) {
             self.save(self.active, false, false);
         }
@@ -4020,9 +4025,10 @@ fn read_limited(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
     let deadline = std::time::Instant::now() + HANDOVER_TIME;
     let mut data = Vec::new();
     let mut chunk = [0u8; 8192];
+    stream.set_read_timeout(Some(HANDOVER_TIME)).ok()?;
     loop {
         let left = deadline.checked_duration_since(std::time::Instant::now())?;
-        stream.set_read_timeout(Some(left.max(std::time::Duration::from_millis(1)))).ok()?;
+        let _ = stream.set_read_timeout(Some(left.max(std::time::Duration::from_millis(1))));
         match stream.read(&mut chunk) {
             Ok(0) => return Some(data),
             Ok(n) => {
@@ -6021,7 +6027,9 @@ mod tests {
         assert_eq!(app.active, 2);
         if cfg!(target_os = "macos") {
             screen.press(&mut app, command(), Key::Tab);
+            screen.press(&mut app, command() | Modifiers::SHIFT, Key::Tab);
             assert_eq!(app.active, 2, "Cmd+Tab belongs to macOS");
+            assert_eq!(texts(&app), vec!["on disk", "", ""], "Cmd+Tab typed into the text");
         }
         screen.press(&mut app, command(), Key::W);
         screen.press(&mut app, command(), Key::W);
