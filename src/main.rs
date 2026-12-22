@@ -13,7 +13,11 @@ const SELF_UPDATE: bool = cfg!(windows);
 const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
 const RELEASES_PAGE: &str = "https://github.com/Hoyle95/stillpad/releases/latest";
 const TAB_BAR_HEIGHT: f32 = 40.0;
-const ICON_SLOT: f32 = 48.0;
+const ICON_GAP: f32 = 4.0;
+const ICON_BOX: f32 = 36.0;
+const ICON_SLOT: f32 = ICON_BOX + ICON_GAP * 2.0;
+const NUMBER_LEFT: f32 = 9.0;
+const NUMBER_RIGHT: f32 = 4.0;
 const TAB_MIN_WIDTH: f32 = 90.0;
 const TAB_MAX_WIDTH: f32 = 220.0;
 const EDITOR_FONT_SIZE: u32 = 15;
@@ -1216,6 +1220,8 @@ struct Doc {
     unsettled: bool,
     win: u64,
     pane: u64,
+    number: u32,
+    alone: bool,
     id: u64,
 }
 
@@ -1241,6 +1247,8 @@ impl Doc {
             unsettled: false,
             win: 0,
             pane: 0,
+            number: 0,
+            alone: true,
             id,
         }
     }
@@ -1288,7 +1296,7 @@ impl Doc {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".to_owned())
+            .unwrap_or_else(|| if self.alone || self.number == 0 { "Untitled".to_owned() } else { format!("Untitled {}", self.number) })
     }
 
     fn dirty(&self) -> bool {
@@ -1815,6 +1823,7 @@ struct Pane {
     strip: egui::Rect,
     body: egui::Rect,
     in_bar: bool,
+    numbers: f32,
     tab_rects: Vec<(u64, egui::Rect)>,
     tab_wheel: f32,
     tab_seen: u64,
@@ -1835,6 +1844,7 @@ impl Pane {
             strip: egui::Rect::ZERO,
             body: egui::Rect::ZERO,
             in_bar: false,
+            numbers: 0.0,
             tab_rects: Vec::new(),
             tab_wheel: 0.0,
             tab_seen: u64::MAX,
@@ -1847,7 +1857,7 @@ impl Pane {
         }
     }
 
-    fn corners(&self, text: egui::Rect) -> CornerRadius {
+    fn corners(&self, text: egui::Rect, window: egui::Rect) -> CornerRadius {
         let mut round = CornerRadius::same(TEXT_ROUND);
         if let Some((_, tab)) = self.tab_rects.iter().find(|(id, _)| *id == self.active) {
             let tab = tab.intersect(self.tab_view);
@@ -1858,6 +1868,15 @@ impl Pane {
             if under(text.right() - f32::from(TEXT_ROUND)) {
                 round.ne = 0;
             }
+        }
+        if text.left() <= window.left() + 0.5 {
+            (round.nw, round.sw) = (0, 0);
+        }
+        if text.right() >= window.right() - 0.5 {
+            (round.ne, round.se) = (0, 0);
+        }
+        if text.bottom() >= window.bottom() - 0.5 {
+            (round.sw, round.se) = (0, 0);
         }
         round
     }
@@ -1971,7 +1990,31 @@ impl Stillpad {
         }
     }
 
+    fn number_untitled(&mut self) {
+        let before: Vec<(u32, bool)> = self.docs.iter().map(|d| (d.number, d.alone)).collect();
+        let alone = self.docs.iter().filter(|d| d.path.is_none()).count() == 1;
+        let mut used = std::collections::HashSet::new();
+        for doc in &mut self.docs {
+            doc.alone = alone;
+            if doc.path.is_some() || alone || !used.insert(doc.number) {
+                doc.number = 0;
+            }
+        }
+        let mut next = 1;
+        for doc in self.docs.iter_mut().filter(|d| d.path.is_none() && d.number == 0) {
+            while used.contains(&next) {
+                next += 1;
+            }
+            doc.number = next;
+            used.insert(next);
+        }
+        if self.docs.iter().map(|d| (d.number, d.alone)).ne(before) {
+            self.repaint_all = true;
+        }
+    }
+
     fn sync_panes(&mut self) {
+        self.number_untitled();
         let win = self.w.id;
         let mut leaves = self.w.shown.ids();
         if !leaves.contains(&self.w.focus) {
@@ -2326,22 +2369,44 @@ impl Stillpad {
         if self.settings.line_numbers { 0.0 } else { TAB_TOP }
     }
 
-    fn lay_panes(&mut self, area: egui::Rect, bar: egui::Rect) {
+    fn number_width(&self, doc: usize, digit: f32) -> f32 {
+        if !self.settings.line_numbers {
+            return 0.0;
+        }
+        let digits = self.docs[doc].text.line_count().to_string().len();
+        (NUMBER_LEFT + digits as f32 * digit + NUMBER_RIGHT).ceil()
+    }
+
+    fn digit_size(&self, ui: &egui::Ui) -> Vec2 {
+        ui.painter().layout_no_wrap("0".into(), FontId::monospace(self.settings.font_size as f32), Color32::WHITE).size()
+    }
+
+    fn lay_panes(&mut self, area: egui::Rect, bar: egui::Rect, digit: f32) {
         let mut rects = Vec::new();
         self.w.shown.rects(area, self.side_gap(), &mut rects);
-        let gap = bar.left() - area.left();
+        let least = TAB_MIN_WIDTH + PLUS_WIDTH;
+        let needed = |app: &Self, id: u64| {
+            let pane = app.w.panes.iter().find(|p| p.id == id);
+            pane.and_then(|p| app.index_of(p.active)).map_or(0.0, |i| app.number_width(i, digit))
+        };
+        let at_left = |rect: &egui::Rect| rect.left() <= area.left();
+        let widest = rects.iter().filter(|(_, rect)| at_left(rect)).map(|(id, _)| needed(self, *id)).fold(bar.left() - area.left(), f32::max);
         for (id, rect) in rects {
-            let Some(p) = self.w.panes.iter_mut().find(|p| p.id == id) else { continue };
-            let left = if rect.left() <= area.left() { bar.left() } else { rect.left() + gap };
+            let Some(at) = self.w.panes.iter().position(|p| p.id == id) else { continue };
+            let numbers = if self.settings.line_numbers && at_left(&rect) { widest } else { needed(self, id) }.min((rect.width() / 2.0).floor().max(0.0));
+            let p = &mut self.w.panes[at];
+            let start = if at_left(&rect) { bar.left() } else { rect.left() };
             let right = if rect.right() >= area.right() { bar.right() } else { rect.right() - 4.0 };
             p.rect = rect;
-            p.in_bar = rect.top() <= area.top() && (!self.w.shown.is_split() || right - left >= TAB_MIN_WIDTH + PLUS_WIDTH);
+            p.in_bar = rect.top() <= area.top() && (!self.w.shown.is_split() || right - start >= least);
+            p.numbers = numbers;
             if p.in_bar {
+                let left = (rect.left() + numbers).min(right - least).max(start);
                 p.strip = egui::Rect::from_min_max(egui::pos2(left, bar.top()), egui::pos2(right.max(left + PLUS_WIDTH), bar.bottom()));
                 p.body = rect;
             } else {
                 (p.strip, p.body) = rect.split_top_bottom_at_y(rect.top() + TAB_BAR_HEIGHT.min(rect.height()));
-                p.strip.min.x += gap.min((rect.width() - TAB_MIN_WIDTH - PLUS_WIDTH).max(0.0));
+                p.strip.min.x += numbers.min((rect.width() - least).max(0.0));
             }
         }
     }
@@ -2350,8 +2415,14 @@ impl Stillpad {
         let ctx = ui.ctx().clone();
         let p = palette(ctx.theme());
         let area = ui.max_rect();
+        let digit = self.digit_size(ui).x;
+        let starts = |app: &Self| app.w.panes.iter().map(|p| (p.id, p.strip.left())).collect::<Vec<_>>();
+        let drawn = starts(self);
         self.sync_panes();
-        self.lay_panes(area, self.w.bar);
+        self.lay_panes(area, self.w.bar, digit);
+        if starts(self) != drawn {
+            ctx.request_repaint();
+        }
         if !self.w.shown.is_split() {
             self.w.float_shift = Vec2::ZERO;
             self.editor(ui, self.active, true);
@@ -2368,8 +2439,12 @@ impl Stillpad {
                 return;
             }
         }
+        let drawn = starts(self);
         self.sync_panes();
-        self.lay_panes(area, self.w.bar);
+        self.lay_panes(area, self.w.bar, digit);
+        if starts(self) != drawn {
+            ctx.request_repaint();
+        }
         if self.w.find_open {
             self.refresh_find();
         }
@@ -3453,6 +3528,7 @@ impl Stillpad {
     }
 
     fn run_file_action(&mut self, action: FileAction, frame: Option<&eframe::Frame>) {
+        self.finish_keeping(true);
         self.flush_session();
         if cfg!(test) {
             self.pending = Some(action);
@@ -3484,7 +3560,7 @@ impl Stillpad {
                         };
                         d.set_file_name(doc.name())
                     }
-                    None => dialog.set_file_name("Untitled.txt"),
+                    None => dialog.set_file_name(format!("{}.txt", doc.name())),
                 };
                 if let Some(path) = dialog.save_file() {
                     if let Some(i) = self.index_of(id) {
@@ -4134,14 +4210,13 @@ impl Stillpad {
 
         self.move_window(ui, rect, "drag");
 
-        let icon_gap = 4.0;
         let edge = window_edge(&ctx);
         let icon_w = ICON_SLOT + edge;
         let buttons_w = WINDOW_BUTTON_WIDTH * 3.0;
 
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + edge + ICON_SLOT / 2.0, rect.top() + TAB_BAR_HEIGHT / 2.0),
-            Vec2::splat(TAB_BAR_HEIGHT - icon_gap * 2.0),
+        let icon_rect = egui::Rect::from_min_max(
+            rect.left_top() + Vec2::splat(edge + ICON_GAP),
+            egui::pos2(rect.left() + icon_w - ICON_GAP, rect.top() + TAB_BAR_HEIGHT - ICON_GAP),
         );
         let ppp = ctx.pixels_per_point();
         let icon_px = ((26.0 * ppp).round() as usize).max(1);
@@ -4333,7 +4408,8 @@ impl Stillpad {
         if self.settings.status_bar {
             area.max.y = (area.max.y - STATUS_HEIGHT).max(area.min.y);
         }
-        self.lay_panes(area, self.w.bar);
+        let digit = self.digit_size(ui).x;
+        self.lay_panes(area, self.w.bar, digit);
         let me = self.w.id;
         let tops: Vec<u64> = self.w.panes.iter().filter(|p| p.in_bar).map(|p| p.id).collect();
         for id in tops {
@@ -4726,12 +4802,13 @@ impl Stillpad {
         let find_current = self.w.find_index.and_then(|i| self.w.find_matches.get(i).copied());
         let now = ctx.input(|i| i.time);
         let font = FontId::monospace(self.settings.font_size as f32);
-        let zero = ui.painter().layout_no_wrap("0".into(), font.clone(), p.text).size();
+        let zero = self.digit_size(ui);
         let area = ui.max_rect();
-        let gutter_w = if line_numbers { ICON_SLOT + window_edge(&ctx) } else { 0.0 };
+        let needed = self.number_width(active, zero.x);
+        let gutter_w = self.w.panes.iter().find(|p| p.id == self.docs[active].pane).map_or(needed, |p| p.numbers);
         let gutter = egui::Rect::from_min_max(area.min, egui::pos2(area.left() + gutter_w, area.bottom()));
         let text_rect = egui::Rect::from_min_max(egui::pos2(gutter.right(), area.top()), area.max);
-        let round = self.w.panes.iter().find(|p| p.id == self.docs[active].pane).map_or(CornerRadius::same(TEXT_ROUND), |p| p.corners(text_rect));
+        let round = self.w.panes.iter().find(|p| p.id == self.docs[active].pane).map_or(CornerRadius::same(TEXT_ROUND), |p| p.corners(text_rect, ctx.content_rect()));
         ui.painter().rect_filled(text_rect, round, p.editor);
         let pad_left = if line_numbers { 12.0 } else { 16.0 };
         let view_h = text_rect.height().max(zero.y);
@@ -4920,8 +4997,6 @@ impl Stillpad {
         }
         let painter = ui.painter_at(text_rect);
         let numbers = ui.painter_at(gutter);
-        let digits = doc.text.line_count().to_string().len() as f32;
-        let number_font = FontId::new(font.size * ((ICON_SLOT - 9.0) / (digits * lay.char_w)).min(1.0), font.family.clone());
         let number_color = p.text_dim.gamma_multiply(0.7);
         let mark = p.text_dim.gamma_multiply(0.45);
         let (s0, s1) = doc.view.range();
@@ -4972,10 +5047,10 @@ impl Stillpad {
             }
             if line_numbers && doc.text.first_in_line(*b) {
                 numbers.text(
-                    egui::pos2(gutter.right() - 4.0, origin.y + lay.line_h / 2.0),
+                    egui::pos2(gutter.right() - NUMBER_RIGHT, origin.y + lay.line_h / 2.0),
                     Align2::RIGHT_CENTER,
                     (b.line + 1).to_string(),
-                    number_font.clone(),
+                    font.clone(),
                     number_color,
                 );
             }
@@ -5004,6 +5079,9 @@ impl Stillpad {
         if doc.text.version() != version {
             self.edited_at.insert(doc_id, self.started.elapsed().as_secs_f64());
             self.session_changed = true;
+            if self.number_width(active, zero.x) != needed {
+                ctx.request_repaint();
+            }
         }
         if no_room {
             self.say("There isn't enough free memory for that change, so it wasn't made. Your text is as it was. Close other programs or tabs, then try again.".to_owned());
@@ -5416,6 +5494,7 @@ impl Stillpad {
             }
         }
 
+        self.number_untitled();
         let doc = &self.docs[self.active];
         let title = format!("{}{} - {APP_NAME}", if doc.dirty() { "*" } else { "" }, doc.name());
         if title != self.w.last_title {
@@ -7399,6 +7478,9 @@ fn session_bytes(docs: &[Doc], active: usize, windows: &[SavedWin]) -> std::io::
         if let Some(n) = panes.iter().position(|p| *p == doc.pane).filter(|_| panes.len() > 1) {
             push_field(&mut out, "pane", n.to_string().as_bytes());
         }
+        if doc.path.is_none() && doc.number > 0 {
+            push_field(&mut out, "untitled", doc.number.to_string().as_bytes());
+        }
         push_field(&mut out, "crlf", if doc.crlf { b"1" } else { b"0" });
         push_field(&mut out, "enc", doc.encoding.key().as_bytes());
         if let Some((modified, len)) = doc.stamp {
@@ -7431,6 +7513,7 @@ struct SavedTab {
     text: Option<String>,
     win: u64,
     pane: Option<u64>,
+    number: u32,
 }
 
 fn read_session(data: &[u8]) -> Option<(Vec<SavedTab>, usize, Vec<SavedWin>)> {
@@ -7450,10 +7533,11 @@ fn read_session(data: &[u8]) -> Option<(Vec<SavedTab>, usize, Vec<SavedWin>)> {
         let text = || String::from_utf8(value.clone()).ok();
         match name.as_str() {
             "active" => active = text()?.parse().unwrap_or(0),
-            "tab" => tabs.push(SavedTab { path: None, crlf: true, encoding: None, stamp: None, text: None, win: 0, pane: None }),
+            "tab" => tabs.push(SavedTab { path: None, crlf: true, encoding: None, stamp: None, text: None, win: 0, pane: None, number: 0 }),
             "window" => windows.push(SavedWin::parse(windows.len() as u64, &text().unwrap_or_default())),
             "win" => tabs.last_mut()?.win = text().and_then(|t| t.parse().ok()).unwrap_or(0),
             "pane" => tabs.last_mut()?.pane = text().and_then(|t| t.parse().ok()),
+            "untitled" => tabs.last_mut()?.number = text().and_then(|t| t.parse().ok()).unwrap_or(0),
             "path" => tabs.last_mut()?.path = Some(path_from_bytes(&value)),
             "crlf" => tabs.last_mut()?.crlf = value == b"1",
             "enc" => tabs.last_mut()?.encoding = Some(Encoding::from_key(&text()?)),
@@ -7595,6 +7679,7 @@ fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<O
             (None, Some(text)) => {
                 let mut doc = Doc::new(id);
                 doc.text = Text::new(text);
+                doc.number = tab.number;
                 doc.crlf = tab.crlf;
                 doc.encoding = tab.encoding.unwrap_or(Encoding::Utf8);
                 doc
@@ -12529,6 +12614,205 @@ mod tests {
         assert_eq!(shown(&app), ["oneL", "Rthree"], "clicking a pane mustn't change what is shown");
     }
 
+    fn frame_at(screen: &mut Screen, app: &mut Stillpad, size: Vec2, ppp: f32, events: Vec<egui::Event>) {
+        screen.time += 0.1;
+        let mut raw = window_state(true, false);
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+        raw.time = Some(screen.time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+        raw.events = events;
+        let mut frame = eframe::Frame::_new_kittest();
+        let out = screen.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.drop_without_applying_deltas();
+    }
+
+    fn split_numbers(name: &str) -> (Stillpad, Screen) {
+        sandbox(name);
+        let mut app = three_tabs();
+        app.active = 0;
+        app.settings.line_numbers = true;
+        let mut screen = Screen::new(&mut app);
+        beside(&mut app, 2, 0, Side::Right);
+        beside(&mut app, 1, 0, Side::Down);
+        screen.settle(&mut app);
+        (app, screen)
+    }
+
+    #[test]
+    fn the_layout_goes_quiet_at_every_scale() {
+        let (mut app, mut screen) = split_numbers("quiet");
+        let lines: Vec<u32> = include_str!("main.rs").lines().enumerate().filter(|(_, l)| l.contains("if starts(self) != drawn")).map(|(n, _)| n as u32 + 2).take(2).collect();
+        assert_eq!(lines.len(), 2);
+        for numbers in [true, false] {
+            app.settings.line_numbers = numbers;
+            for status in [false, true] {
+                app.settings.status_bar = status;
+                for ppp in [1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.25] {
+                    for w in [420.0, 768.0, 953.0, 1201.0, 2047.0] {
+                        let size = Vec2::new(w, 1001.0) / ppp;
+                        for _ in 0..12 {
+                            frame_at(&mut screen, &mut app, size, ppp, Vec::new());
+                        }
+                        let causes = screen.ctx.repaint_causes();
+                        assert!(!causes.iter().any(|c| c.file.ends_with("main.rs") && lines.contains(&c.line)), "scale {ppp}, width {w}: {causes:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_never_take_more_than_half_a_narrow_pane() {
+        let (mut app, mut screen) = split_numbers("narrow");
+        for d in &mut app.docs {
+            d.text = "\n".repeat(999_999).as_str().into();
+        }
+        app.settings.font_size = 40;
+        for _ in 0..12 {
+            frame_at(&mut screen, &mut app, Vec2::new(MIN_WIDTH, MIN_HEIGHT), 1.0, Vec::new());
+        }
+        let room: Vec<(f32, f32)> = app.w.panes.iter().map(|p| (p.rect.width(), p.numbers)).collect();
+        assert!(room.iter().all(|(w, n)| *w > 0.0 && w - n >= w / 2.0), "pane width and numbers width: {room:?}");
+    }
+
+    #[test]
+    fn random_use_with_numbers_never_breaks() { random_use("random-use", 0x1234_5678_9ABC_DEF1); }
+
+    fn random_use(name: &str, mut seed: u64) {
+        let (mut app, mut screen) = split_numbers(name);
+        let mut roll = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        for step in 0..600 {
+            if step % 5 == 0 {
+                app.settings.font_size = [8, 15, 40][roll(3)];
+                app.settings.line_numbers = roll(4) > 0;
+                app.settings.line_wrap = roll(2) == 0;
+                app.settings.status_bar = roll(2) == 0;
+                app.settings.show_whitespace = roll(2) == 0;
+                let i = roll(app.docs.len());
+                let lines = [0, 8, 9, 98, 99, 9_999, 100_000][roll(7)];
+                app.docs[i].text = format!("{}{}", "ab c\t\u{1F600}\n".repeat(lines), "word ".repeat(roll(3) * 900)).as_str().into();
+                app.docs[i].clamp_view();
+                if roll(3) == 0 && app.docs.len() < 8 {
+                    app.new_tab();
+                }
+                if roll(6) == 0 && app.docs.len() > 1 {
+                    let n = roll(app.docs.len());
+                    app.remove_tab(n);
+                }
+                if roll(4) == 0 && app.tabs().len() > 1 {
+                    let mine = app.tabs();
+                    let (a, b) = (mine[roll(mine.len())], mine[roll(mine.len())]);
+                    if a != b {
+                        beside(&mut app, a, b, [Side::Left, Side::Right, Side::Up, Side::Down][roll(4)]);
+                    }
+                }
+                app.sync_panes();
+            }
+            let size = Vec2::new([1.0, 60.0, 420.0, 960.0][roll(4)], [1.0, 45.0, 260.0, 640.0][roll(4)]);
+            let pos = egui::pos2(roll(960) as f32, roll(640) as f32 + 42.0);
+            let events = match roll(5) {
+                0 => vec![egui::Event::Text("x".into())],
+                1 => vec![egui::Event::Key { key: [Key::Enter, Key::PageDown, Key::ArrowUp, Key::ArrowDown, Key::End, Key::Backspace][roll(6)], physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+                2 => vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+                3 => vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+                _ => Vec::new(),
+            };
+            frame_at(&mut screen, &mut app, size, [1.0, 1.25, 2.0][roll(3)], events);
+            app.asking = None;
+            app.pending = None;
+            app.sync_panes();
+            sound(&app);
+            let mut names: Vec<String> = app.docs.iter().map(|d| d.name()).collect();
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), app.docs.len(), "two untitled tabs share a name");
+        }
+    }
+
+    #[test]
+    fn typing_is_kept_before_a_box_even_while_a_copy_is_being_written() {
+        sandbox("box");
+        let mut app = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut app);
+        app.docs[0].text = "typed a moment ago".into();
+        app.touch();
+        app.session_saved_at = app.now() + 3600.0;
+        let slow = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            Ok(Vec::new())
+        });
+        app.keeping = Some((slow, true));
+        screen.press(&mut app, command(), Key::O);
+        assert!(matches!(app.pending, Some(FileAction::Open)));
+        assert_eq!(kept(), vec![(None, "typed a moment ago".to_owned(), true)], "the tabs were not kept before the Open box");
+    }
+
+    #[test]
+    fn strange_untitled_numbers_in_the_kept_tabs_are_harmless() {
+        sandbox("untitled");
+        for value in ["", "0", "-1", "1", "4294967295", "4294967296", "x", "\u{1F600}", "99999999999999999999999"] {
+            let docs: Vec<Doc> = (1..4).map(|n| { let mut d = Doc::new(n); d.text = format!("text {n}").as_str().into(); d }).collect();
+            let plain = session_bytes(&docs, 0, &[]).unwrap();
+            let mut out = SESSION_HEADER.to_vec();
+            for (name, v) in read_fields(&plain[SESSION_HEADER.len()..]).unwrap() {
+                push_field(&mut out, &name, &v);
+                if name == "tab" {
+                    push_field(&mut out, "untitled", value.as_bytes());
+                }
+            }
+            std::fs::write(session_path(), &out).unwrap();
+            let back = super::tests::app(Vec::new(), true);
+            assert_eq!(texts(&back), ["text 1", "text 2", "text 3"], "{value}");
+            let names: std::collections::HashSet<String> = back.docs.iter().map(|d| d.name()).collect();
+            assert_eq!(names.len(), 3, "{value}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn untitled_tabs_are_numbered_when_there_are_several() {
+        let dir = sandbox("untitled-numbers");
+        let names = |app: &Stillpad| app.docs.iter().map(|d| d.name()).collect::<Vec<_>>();
+        let mut one = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut one);
+        assert_eq!(names(&one), ["Untitled"], "one on its own has no number");
+        screen.press(&mut one, command(), Key::N);
+        screen.press(&mut one, command(), Key::N);
+        assert_eq!(names(&one), ["Untitled 1", "Untitled 2", "Untitled 3"]);
+        assert_eq!(one.w.last_title, "Untitled 3 - Stillpad");
+        one.remove_tab(1);
+        screen.settle(&mut one);
+        assert_eq!(names(&one), ["Untitled 1", "Untitled 3"], "the others keep their numbers");
+        for (doc, text) in one.docs.iter_mut().zip(["first", "third"]) {
+            doc.text = text.into();
+        }
+        one.docs.swap(0, 1);
+        one.save_session_now();
+        drop(one);
+
+        let mut back = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut back);
+        assert_eq!(texts(&back), ["third", "first"]);
+        assert_eq!(names(&back), ["Untitled 3", "Untitled 1"], "numbers come back with their tabs");
+        screen.press(&mut back, command(), Key::N);
+        assert_eq!(names(&back), ["Untitled 3", "Untitled 1", "Untitled 2"], "a new tab takes the lowest free number");
+        assert!(back.write_doc(0, dir.join("saved.txt"), SaveHow::Manual, false));
+        screen.settle(&mut back);
+        assert_eq!(names(&back), ["saved.txt", "Untitled 1", "Untitled 2"]);
+        back.remove_tab(1);
+        screen.settle(&mut back);
+        assert_eq!(names(&back), ["saved.txt", "Untitled"], "the last one left has no number");
+        screen.press(&mut back, command(), Key::N);
+        assert_eq!(names(&back), ["saved.txt", "Untitled 1", "Untitled 2"]);
+        back.docs[2].number = 1;
+        screen.settle(&mut back);
+        assert_eq!(names(&back), ["saved.txt", "Untitled 1", "Untitled 2"], "two tabs never share a number");
+    }
+
     #[test]
     fn each_pane_has_its_own_tabs() {
         sandbox("split-tabs");
@@ -12648,25 +12932,131 @@ mod tests {
         let mut app = three_tabs();
         app.active = 0;
         let mut screen = Screen::new(&mut app);
-        let corners = |app: &Stillpad, n: usize| {
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0));
+        let corners = |app: &Stillpad, n: usize, numbers: f32| {
             let p = &app.w.panes[n];
-            let c = p.corners(p.body.with_min_x(p.body.left() + app.w.bar.left()));
+            let c = p.corners(p.body.with_min_x(p.body.left() + numbers), window);
             [c.nw, c.ne, c.sw, c.se].map(|r| r > 0)
         };
+        let stones = app.w.bar.left();
         screen.settle(&mut app);
-        assert_eq!(corners(&app, 0), [false, true, true, true], "the first tab joins the text at its corner");
+        assert_eq!(corners(&app, 0, 0.0), [false; 4], "on its own the text touches the window's edges all round");
+        assert_eq!(corners(&app, 0, stones), [false; 4], "the first tab joins the text at its corner");
         app.active = 1;
         screen.settle(&mut app);
-        assert_eq!(corners(&app, 0), [true; 4], "with another tab in use that corner is round too");
+        assert_eq!(corners(&app, 0, stones), [true, false, false, false], "beside the numbers, with another tab in use, that corner is round");
         beside(&mut app, 2, 0, Side::Right);
         screen.settle(&mut app);
         assert_eq!(app.w.panes.len(), 2);
-        assert_eq!(corners(&app, 0), [true; 4]);
-        assert_eq!(corners(&app, 1), [false, true, true, true], "each side has its own corners");
+        assert_eq!(corners(&app, 0, 0.0), [false, true, false, false], "only the corner away from the window's edges is round");
+        assert_eq!(corners(&app, 1, 0.0), [false; 4], "its tab joins one corner and the rest are at the edges");
+        app.settings.status_bar = true;
+        screen.settle(&mut app);
+        assert_eq!(corners(&app, 0, 0.0), [false, true, false, true], "above the status bar the inner corner is round");
+        assert_eq!(corners(&app, 1, 0.0), [false, false, true, false], "above the status bar the inner corner is round");
     }
 
     #[test]
-    fn every_pane_has_a_gap_that_moves_the_window() {
+    fn line_numbers_keep_the_text_size_and_the_strip_fits_them() {
+        sandbox("number-strip");
+        let mut app = app(Vec::new(), true);
+        app.settings.line_numbers = true;
+        let mut screen = Screen::new(&mut app);
+        let mut strip = |app: &mut Stillpad, lines: usize, size: u32| {
+            app.settings.font_size = size as _;
+            app.docs[0].text = "\n".repeat(lines - 1).as_str().into();
+            app.w.editor_select = Some((app.docs[0].id, lines - 1, lines - 1));
+            screen.settle(app);
+            screen.time += 0.1;
+            let mut raw = window_state(true, false);
+            raw.time = Some(screen.time);
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0)));
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut out = screen.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            let shapes = std::mem::take(&mut out.shapes);
+            out.drop_without_applying_deltas();
+            let last = lines.to_string();
+            let (clip, text) = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == last => Some((s.clip_rect, t.clone())),
+                    _ => None,
+                })
+                .expect("the last line's number is drawn");
+            assert_eq!(text.galley.job.sections[0].format.font_id.size, size as f32, "{lines} lines at {size}");
+            let number = text.galley.rect.translate(text.pos.to_vec2());
+            assert!(number.left() >= clip.left() + NUMBER_LEFT - 0.5, "{lines} lines at {size}: {number:?} in {clip:?}");
+            assert!(number.right() <= clip.right(), "{lines} lines at {size}: {number:?} in {clip:?}");
+            let spare = clip.width() - number.width();
+            let stones = app.w.bar.left();
+            assert!(clip.width() == stones || (clip.width() > stones && spare <= NUMBER_LEFT + NUMBER_RIGHT + 2.5), "{lines} lines at {size}: {spare} px spare");
+            assert_eq!(clip.right(), app.w.panes[0].strip.left(), "{lines} lines at {size}: the text starts with the first tab");
+            clip.width()
+        };
+        for size in [8, 15, 40] {
+            let widths = [9, 10, 100, 1000, 10_000, 123_456].map(|lines| strip(&mut app, lines, size));
+            assert!(widths.windows(2).all(|w| w[0] <= w[1]) && widths[0] < widths[5], "more digits widen the strip: {widths:?}");
+        }
+        let stones = app.w.bar.left();
+        assert_eq!(strip(&mut app, 9, 15), stones, "beside the stones the strip is never narrower than them");
+    }
+
+    #[test]
+    fn tabs_start_where_the_text_does_and_make_way_for_the_numbers() {
+        sandbox("tabs-flush");
+        let mut app = three_tabs();
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        beside(&mut app, 2, 0, Side::Right);
+        beside(&mut app, 1, 2, Side::Down);
+        screen.settle(&mut app);
+        let stones = app.w.bar.left();
+        for p in &app.w.panes {
+            let start = if p.rect.left() == 0.0 { stones } else { p.rect.left() };
+            assert_eq!(p.strip.left(), start, "no numbers: the tabs start with the text");
+        }
+        app.settings.line_numbers = true;
+        let mut last = 0.0;
+        for lines in [9, 99, 999, 99_999] {
+            for i in 0..app.docs.len() {
+                app.docs[i].text = "\n".repeat(lines - 1).as_str().into();
+            }
+            screen.settle(&mut app);
+            let digit = screen.ctx.fonts_mut(|f| f.layout_no_wrap("0".into(), FontId::monospace(app.settings.font_size as f32), Color32::WHITE).size().x);
+            let wide = app.number_width(0, digit);
+            assert!(wide > last, "{lines} lines");
+            last = wide;
+            for p in &app.w.panes {
+                let start = if p.rect.left() == 0.0 { stones.max(wide) } else { p.rect.left() + wide };
+                assert!((p.strip.left() - start).abs() <= 1.0, "{lines} lines: {} not {start}", p.strip.left());
+                assert_eq!(p.rect.left() + p.numbers, p.strip.left(), "{lines} lines: the numbers end where the tabs start");
+                assert!(p.tab_rects.iter().all(|(_, r)| r.left() >= p.strip.left() - 0.5), "{lines} lines");
+            }
+        }
+        assert!(last > stones, "a long file pushes the first tab past the stones");
+
+        let mut app = three_tabs();
+        app.active = 0;
+        app.settings.line_numbers = true;
+        let mut screen = Screen::new(&mut app);
+        beside(&mut app, 2, 0, Side::Right);
+        beside(&mut app, 1, 0, Side::Down);
+        let lower = app.docs[app.active].id;
+        for lines in [9, 99_999] {
+            let low = app.docs.iter().position(|d| d.id == lower).unwrap();
+            app.docs[low].text = "\n".repeat(lines - 1).as_str().into();
+            screen.settle(&mut app);
+            let left: Vec<f32> = app.w.panes.iter().filter(|p| p.rect.left() == 0.0).map(|p| p.strip.left()).collect();
+            assert_eq!(left.len(), 2);
+            assert_eq!(left[0], left[1], "{lines} lines below: panes down the left line up");
+            assert!(left[0] >= stones && (lines == 9 || left[0] > stones), "{lines} lines below: {left:?}");
+            assert!(app.w.panes.iter().all(|p| p.rect.left() + p.numbers == p.strip.left()), "{lines} lines below");
+            assert!(app.w.panes.iter().any(|p| p.rect.left() > 0.0 && p.numbers < stones), "the pane on the right only takes what it needs");
+        }
+    }
+
+    #[test]
+    fn every_pane_has_room_that_moves_the_window() {
         sandbox("pane-gap");
         let mut app = three_tabs();
         app.active = 0;
@@ -12674,7 +13064,6 @@ mod tests {
         beside(&mut app, 2, 0, Side::Right);
         beside(&mut app, 1, 2, Side::Down);
         screen.settle(&mut app);
-        let gap = app.w.bar.left();
         assert_eq!(app.w.panes.len(), 3);
         for (numbers, between) in [(false, TAB_TOP), (true, 0.0)] {
             app.settings.line_numbers = numbers;
@@ -12685,8 +13074,7 @@ mod tests {
         }
         let rects: Vec<(egui::Rect, egui::Rect, egui::Rect)> = app.w.panes.iter().map(|p| (p.rect, p.strip, p.body)).collect();
         for (rect, strip, body) in rects {
-            assert_eq!(strip.left(), rect.left() + gap);
-            for x in [rect.left() + gap / 2.0, strip.right() - 60.0] {
+            for x in [(rect.left() + strip.left()) / 2.0, strip.right() - 60.0] {
                 let mut moved = false;
                 let y = body.top() - 15.0;
                 let button = |pressed| egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
@@ -12821,7 +13209,7 @@ mod tests {
         let lay = |app: &mut Stillpad| {
             app.enter(1);
             let bar = egui::Rect::from_min_max(egui::pos2(49.0, 0.0), egui::pos2(700.0, 40.0));
-            app.lay_panes(egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(960.0, 640.0)), bar);
+            app.lay_panes(egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(960.0, 640.0)), bar, 8.0);
             app.enter(0);
         };
         lay(&mut app);
