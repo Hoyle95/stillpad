@@ -20,7 +20,7 @@
 </details>
 
 > [!WARNING]
-> Stillpad is in beta. Please don't use it yet for important documents, and keep a copy of anything you can't lose.
+> Stillpad is in beta. It has only been heavily tested on Windows, so it may be buggy on other platforms.
 
 ## Install
 
@@ -53,6 +53,8 @@ On Mac and Linux, Stillpad tells you when there's an update and opens the downlo
 ## Features
 
 - Tabs: drag them to reorder, scroll over them to switch, or drag files onto the window
+- Split the window: drag a tab onto the text to put files side by side or one above the other, as many times as you like
+- Several windows: drag a tab outside to give it its own window, or into another window to move it. Closing one closes them all, and they all come back
 - Your tabs come back when you reopen it, unsaved text included, even after a crash
 - Asks before closing unsaved work, or saving over a file another program has changed
 - A file changed by another program updates by itself, unless you have unsaved changes in it
@@ -73,7 +75,7 @@ Click the stones at the top left. The same menu has New tab, Open, Save, Save as
 | Show whitespace | Off | Dots for spaces, arrows for tabs |
 | Status bar | Off | Line and column, words and characters, text size, line endings and encoding. Click the line and column to go to a line |
 | Auto save | Off | Saves a file a second after you stop typing. Untitled tabs aren't saved to disk, but still come back when you reopen Stillpad |
-| Last tab closes Stillpad | Off | Off: closing the last tab leaves a new blank one. On: closing the last tab closes Stillpad, and it opens empty next time |
+| Last tab closes Stillpad | Off | Off: closing the last tab leaves a new blank one. On: closing the last tab closes Stillpad, and it opens empty next time. With several windows open, closing a window's last tab always closes just that window |
 | Theme | Windows | Or Everforest, Solarized, Gruvbox, Catppuccin, Rosé Pine, Pink Candy, Hello Kathy, Nord, Dracula, Fairy Floss or Soft Era |
 | Mode | Match Windows | Or Light or Dark. Nord, Dracula and Fairy Floss are dark only; Soft Era is light only |
 | Text size | 15 | 8 to 40 |
