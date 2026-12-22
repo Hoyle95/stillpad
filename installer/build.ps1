@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $dist = "$root\target\dist"
+$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"
 if (Test-Path $dist) { Remove-Item "$dist\*" -Force }
 cargo test --release --manifest-path "$root\Cargo.toml"
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
