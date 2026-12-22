@@ -5,11 +5,23 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
-eframe = { version = "0.38.1", features = ["glow"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "wayland", "x11"] }
 rfd = "0.18.0"
+winit = "0.30.13"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu"] }
 
 [features]
 portable = []
 
 [build-dependencies]
 embed-resource = "3.0.12"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

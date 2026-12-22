@@ -103,41 +103,42 @@ fn main() -> eframe::Result {
         .with_drag_and_drop(true)
         .with_decorations(false)
         .with_icon(Arc::new(if cfg!(windows) { egui::IconData::default() } else { app_icon() }));
-    let waiting = Arc::new(std::sync::Mutex::new(Some((server, files, incoming, notice))));
-    let run = |renderer: eframe::Renderer| {
-        let waiting = waiting.clone();
-        let options = eframe::NativeOptions { viewport: viewport.clone(), renderer, ..Default::default() };
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let has_started = started.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             APP_NAME,
             options,
             Box::new(move |cc| {
-                let taken = waiting.lock().ok().and_then(|mut w| w.take());
-                let Some((server, files, incoming, notice)) = taken else { return Err("Stillpad has already started".into()) };
+                has_started.store(true, std::sync::atomic::Ordering::SeqCst);
                 cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
                 if let Some((listener, token)) = server {
                     listen(listener, token, incoming.clone(), cc.egui_ctx.clone());
                 }
+                #[cfg(windows)]
+                SLOW_RESIZE.store(intel_opengl(cc.gl.as_deref()), std::sync::atomic::Ordering::Relaxed);
                 let app = Stillpad::new(files, use_session, incoming, notice);
                 app.settings.scheme.make_current();
                 setup_fonts(&cc.egui_ctx, app.settings.tab_size);
                 setup_style(&cc.egui_ctx);
                 cc.egui_ctx.set_theme(theme_preference(&app.settings));
-                Ok(Box::new(app))
+                Ok(Box::new(Shell::new(app)))
             }),
         )
-    };
-    let wanted = std::env::var("STILLPAD_RENDERER").unwrap_or_default();
-    let (first, second) = if wanted == "wgpu" || (wanted != "opengl" && cfg!(target_os = "macos")) {
-        (eframe::Renderer::Wgpu, eframe::Renderer::Glow)
-    } else {
-        (eframe::Renderer::Glow, eframe::Renderer::Wgpu)
-    };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(first)));
-    let not_started = waiting.lock().is_ok_and(|w| w.is_some());
+    }));
+    if !matches!(result, Ok(Ok(()))) && !started.load(std::sync::atomic::Ordering::SeqCst) {
+        let needs = if cfg!(target_os = "macos") { "Metal" } else { "OpenGL" };
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(APP_NAME)
+            .set_description(format!(
+                "Stillpad couldn't open its window. It draws with {needs}, which didn't start on this computer. Updating the graphics driver may help.\n\nYour tabs and unsaved text are still saved."
+            ))
+            .show();
+    }
     match result {
-        Ok(Ok(())) => Ok(()),
-        _ if not_started => run(second),
-        Ok(Err(e)) => Err(e),
+        Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
@@ -831,11 +832,6 @@ fn must_write_in_place(target: &Path) -> std::io::Result<bool> {
     Ok(ok != 0 && info[10] > 1)
 }
 
-#[cfg(not(any(unix, windows)))]
-fn must_write_in_place(_target: &Path) -> std::io::Result<bool> {
-    Ok(false)
-}
-
 #[cfg(unix)]
 fn owned_by_someone_else(target: &Path, tmp: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -1131,16 +1127,6 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-#[cfg(not(any(unix, windows)))]
-fn path_to_bytes(path: &Path) -> Vec<u8> {
-    path.to_string_lossy().as_bytes().to_vec()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn path_from_bytes(bytes: &[u8]) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
-}
-
 fn hash_bytes(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;
     let mut h = std::hash::DefaultHasher::new();
@@ -1209,6 +1195,7 @@ enum WriteError {
     Failed(String),
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Doc {
     path: Option<PathBuf>,
     text: Text,
@@ -1227,6 +1214,8 @@ struct Doc {
     mixed_eol: bool,
     unreadable_at: Option<Stamp>,
     unsettled: bool,
+    win: u64,
+    pane: u64,
     id: u64,
 }
 
@@ -1250,6 +1239,8 @@ impl Doc {
             mixed_eol: false,
             unreadable_at: None,
             unsettled: false,
+            win: 0,
+            pane: 0,
             id,
         }
     }
@@ -1281,21 +1272,14 @@ impl Doc {
             path: Some(path.to_owned()),
             saved_text,
             text,
-            view: View::new(),
-            undo: Undo::default(),
             same,
             crlf,
             encoding,
             stamp,
-            gone: false,
-            emptied: false,
-            no_room: false,
-            disk_unknown: false,
             disk_hash: Some(hash),
             mixed_eol,
-            unreadable_at: None,
             unsettled: stamp.is_some_and(just_written),
-            id,
+            ..Self::new(id)
         })
     }
 
@@ -1528,9 +1512,7 @@ impl Doc {
         }
         match Doc::from_bytes(&path, self.id, Some(now), bytes, hash) {
             Ok(fresh) => {
-                let view = self.view;
-                *self = fresh;
-                self.view = view;
+                *self = Doc { view: self.view, win: self.win, pane: self.pane, ..fresh };
                 self.view.ime = None;
                 self.clamp_view();
                 true
@@ -1575,39 +1557,1174 @@ enum FileAction {
     SaveAs { id: u64, close_after: bool },
 }
 
-struct Stillpad {
-    docs: Vec<Doc>,
-    active: usize,
-    next_id: u64,
-    asking: Option<u64>,
-    quit: bool,
-    settings: Settings,
-    update_result: Arc<std::sync::Mutex<Option<String>>>,
-    update_started: bool,
-    update_download: Arc<std::sync::Mutex<Option<Result<PathBuf, String>>>>,
-    downloading: bool,
+const PLUS_WIDTH: f32 = 36.0;
+const TAB_ARROW: f32 = 26.0;
+const TEXT_ROUND: u8 = 8;
+const TAB_SLIDE: f32 = 18.0;
+const TAB_DRAG_SLIDE: f32 = 500.0;
+const PANE_LEAST: f32 = 60.0;
+const TAB_TOP: f32 = 8.0;
+const RESIZE_FRAME: std::time::Duration = std::time::Duration::from_millis(50);
+const RESIZE_BURST: std::time::Duration = std::time::Duration::from_millis(100);
+const PANE_WIDE: f32 = 120.0;
+const PANE_TALL: f32 = 80.0;
+const PANE_DEPTH: usize = 64;
+const DRAG_SLACK: f32 = 24.0;
+const FLOAT_WIDE: f32 = 470.0;
+const HIDE_FIRST: bool = !cfg!(target_os = "linux");
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Side {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drop {
+    Tabs(u64, Option<u64>),
+    Pane(u64, Side),
+    NewWindow,
+    Nothing,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Drag {
+    id: u64,
+    win: u64,
+    to: Drop,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Split {
+    Pane(u64),
+    Pair { down: bool, at: f32, a: Box<Split>, b: Box<Split> },
+}
+
+struct Bar {
+    path: Vec<bool>,
+    down: bool,
+    area: egui::Rect,
+    line: f32,
+}
+
+fn halves(area: egui::Rect, down: bool, at: f32, gap: f32) -> (egui::Rect, egui::Rect) {
+    let len = if down { area.height() } else { area.width() }.max(0.0);
+    let least = PANE_LEAST.min(len / 2.0);
+    let cut = (len * at).round().clamp(least, len - least);
+    if down {
+        area.split_top_bottom_at_y(area.top() + cut)
+    } else {
+        let (mut a, mut b) = area.split_left_right_at_x(area.left() + cut);
+        let gap = (gap / 2.0).min(len / 4.0);
+        a.max.x -= gap;
+        b.min.x += gap;
+        (a, b)
+    }
+}
+
+fn half_of(area: egui::Rect, side: Side) -> egui::Rect {
+    let (a, b) = halves(area, matches!(side, Side::Up | Side::Down), 0.5, 0.0);
+    if matches!(side, Side::Left | Side::Up) { a } else { b }
+}
+
+fn nearest_side(area: egui::Rect, pos: egui::Pos2) -> Side {
+    let x = (pos.x - area.left()) / area.width().max(1.0);
+    let y = (pos.y - area.top()) / area.height().max(1.0);
+    let mut best = (x, Side::Left);
+    for other in [(1.0 - x, Side::Right), (y, Side::Up), (1.0 - y, Side::Down)] {
+        if other.0 < best.0 {
+            best = other;
+        }
+    }
+    best.1
+}
+
+impl Split {
+    fn collect(&self, out: &mut Vec<u64>) {
+        match self {
+            Split::Pane(id) => out.push(*id),
+            Split::Pair { a, b, .. } => {
+                a.collect(out);
+                b.collect(out);
+            }
+        }
+    }
+
+    fn ids(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.collect(&mut out);
+        out
+    }
+
+    fn is_split(&self) -> bool {
+        matches!(self, Split::Pair { .. })
+    }
+
+    fn without(self, id: u64) -> (Option<Split>, Option<u64>) {
+        match self {
+            Split::Pane(p) if p == id => (None, None),
+            Split::Pane(p) => (Some(Split::Pane(p)), None),
+            Split::Pair { down, at, a, b } => {
+                let (left, near_a) = a.without(id);
+                let (right, near_b) = b.without(id);
+                match (left, right) {
+                    (Some(a), Some(b)) => (Some(Split::Pair { down, at, a: Box::new(a), b: Box::new(b) }), near_a.or(near_b)),
+                    (None, Some(rest)) => {
+                        let near = rest.ids().first().copied();
+                        (Some(rest), near)
+                    }
+                    (Some(rest), None) => {
+                        let near = rest.ids().last().copied();
+                        (Some(rest), near)
+                    }
+                    (None, None) => (None, None),
+                }
+            }
+        }
+    }
+
+    fn put(&mut self, target: u64, id: u64, side: Side) -> bool {
+        match self {
+            Split::Pane(p) if *p == target => {
+                let (old, new) = (Box::new(Split::Pane(target)), Box::new(Split::Pane(id)));
+                let first = matches!(side, Side::Left | Side::Up);
+                let (a, b) = if first { (new, old) } else { (old, new) };
+                *self = Split::Pair { down: matches!(side, Side::Up | Side::Down), at: 0.5, a, b };
+                true
+            }
+            Split::Pane(_) => false,
+            Split::Pair { a, b, .. } => a.put(target, id, side) || b.put(target, id, side),
+        }
+    }
+
+    fn rects(&self, area: egui::Rect, gap: f32, out: &mut Vec<(u64, egui::Rect)>) {
+        match self {
+            Split::Pane(id) => out.push((*id, area)),
+            Split::Pair { down, at, a, b } => {
+                let (first, second) = halves(area, *down, *at, gap);
+                a.rects(first, gap, out);
+                b.rects(second, gap, out);
+            }
+        }
+    }
+
+    fn bars(&self, area: egui::Rect, gap: f32, path: &mut Vec<bool>, out: &mut Vec<Bar>) {
+        if let Split::Pair { down, at, a, b } = self {
+            let (first, second) = halves(area, *down, *at, gap);
+            out.push(Bar { path: path.clone(), down: *down, area, line: if *down { first.bottom() } else { (first.right() + second.left()) / 2.0 } });
+            path.push(false);
+            a.bars(first, gap, path, out);
+            path.pop();
+            path.push(true);
+            b.bars(second, gap, path, out);
+            path.pop();
+        }
+    }
+
+    fn at_mut(&mut self, path: &[bool]) -> Option<&mut f32> {
+        match (self, path.split_first()) {
+            (Split::Pair { at, .. }, None) => Some(at),
+            (Split::Pair { a, b, .. }, Some((second, rest))) => if *second { b } else { a }.at_mut(rest),
+            (Split::Pane(_), _) => None,
+        }
+    }
+
+    fn write(&self, index: &dyn Fn(u64) -> Option<usize>, out: &mut String) {
+        match self {
+            Split::Pane(id) => out.push_str(&index(*id).map_or_else(|| "x".to_owned(), |i| i.to_string())),
+            Split::Pair { down, at, a, b } => {
+                out.push_str(&format!("{}{at:.4}(", if *down { 'v' } else { 'h' }));
+                a.write(index, out);
+                out.push(',');
+                b.write(index, out);
+                out.push(')');
+            }
+        }
+    }
+
+    fn read(text: &str, leaf: &mut dyn FnMut(usize) -> u64) -> Option<Split> {
+        let mut rest = text;
+        let split = Self::read_part(&mut rest, leaf, 0)?;
+        rest.is_empty().then_some(split)
+    }
+
+    fn read_part(rest: &mut &str, leaf: &mut dyn FnMut(usize) -> u64, depth: usize) -> Option<Split> {
+        if depth > PANE_DEPTH {
+            return None;
+        }
+        let expect = |rest: &mut &str, c: char| -> Option<()> {
+            *rest = rest.strip_prefix(c)?;
+            Some(())
+        };
+        let down = match rest.chars().next()? {
+            'h' => false,
+            'v' => true,
+            _ => {
+                let end = rest.find([',', ')', '(']).unwrap_or(rest.len());
+                let (word, after) = rest.split_at(end);
+                *rest = after;
+                return Some(Split::Pane(leaf(word.parse().unwrap_or(usize::MAX))));
+            }
+        };
+        *rest = &rest[1..];
+        let open = rest.find('(')?;
+        let at = rest[..open].parse::<f32>().ok().filter(|n| n.is_finite())?.clamp(0.02, 0.98);
+        *rest = &rest[open..];
+        expect(rest, '(')?;
+        let a = Self::read_part(rest, leaf, depth + 1)?;
+        expect(rest, ',')?;
+        let b = Self::read_part(rest, leaf, depth + 1)?;
+        expect(rest, ')')?;
+        Some(Split::Pair { down, at, a: Box::new(a), b: Box::new(b) })
+    }
+}
+
+static SLOW_RESIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn intel_opengl(gl: Option<&eframe::glow::Context>) -> bool {
+    use eframe::glow::HasContext;
+    gl.is_some_and(|gl| unsafe { gl.get_parameter_string(eframe::glow::VENDOR) }.to_lowercase().contains("intel"))
+}
+
+struct Pace {
+    size: Vec2,
+    drawn: std::time::Instant,
+    resized: Option<std::time::Instant>,
+}
+
+impl Pace {
+    fn wait(&mut self, size: Vec2, now: std::time::Instant) -> std::time::Duration {
+        if size != self.size && self.size != Vec2::ZERO {
+            self.resized = Some(now);
+        }
+        self.size = size;
+        let resizing = self.resized.is_some_and(|at| now.saturating_duration_since(at) < RESIZE_BURST);
+        let wait = if resizing { RESIZE_FRAME.saturating_sub(now.saturating_duration_since(self.drawn)) } else { std::time::Duration::ZERO };
+        self.drawn = now + wait;
+        wait
+    }
+}
+
+struct Pane {
+    id: u64,
+    active: u64,
+    rect: egui::Rect,
+    strip: egui::Rect,
+    body: egui::Rect,
+    in_bar: bool,
+    tab_rects: Vec<(u64, egui::Rect)>,
+    tab_wheel: f32,
+    tab_seen: u64,
+    tab_off: f32,
+    tab_to: f32,
+    tab_view: egui::Rect,
+    tabs_before: Option<Vec<(u64, String)>>,
+    tab_born: std::collections::HashMap<u64, f64>,
+    tab_ghosts: Vec<TabGhost>,
+}
+
+impl Pane {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            active: 0,
+            rect: egui::Rect::ZERO,
+            strip: egui::Rect::ZERO,
+            body: egui::Rect::ZERO,
+            in_bar: false,
+            tab_rects: Vec::new(),
+            tab_wheel: 0.0,
+            tab_seen: u64::MAX,
+            tab_off: 0.0,
+            tab_to: 0.0,
+            tab_view: egui::Rect::ZERO,
+            tabs_before: None,
+            tab_born: std::collections::HashMap::new(),
+            tab_ghosts: Vec::new(),
+        }
+    }
+
+    fn corners(&self, text: egui::Rect) -> CornerRadius {
+        let mut round = CornerRadius::same(TEXT_ROUND);
+        if let Some((_, tab)) = self.tab_rects.iter().find(|(id, _)| *id == self.active) {
+            let tab = tab.intersect(self.tab_view);
+            let under = |from: f32| tab.width() > 0.0 && tab.left() < from + f32::from(TEXT_ROUND) && tab.right() > from;
+            if under(text.left()) {
+                round.nw = 0;
+            }
+            if under(text.right() - f32::from(TEXT_ROUND)) {
+                round.ne = 0;
+            }
+        }
+        round
+    }
+}
+
+fn viewport_of(win: u64) -> egui::ViewportId {
+    if win == 0 { egui::ViewportId::ROOT } else { egui::ViewportId::from_hash_of(("stillpad-window", win)) }
+}
+
+struct Shell(Arc<std::sync::Mutex<Stillpad>>);
+
+impl Shell {
+    fn new(app: Stillpad) -> Self {
+        let shared = Arc::new(std::sync::Mutex::new(app));
+        Self::with(&shared, |app| app.me = Some(Arc::downgrade(&shared)));
+        Self(shared)
+    }
+
+    fn with(app: &std::sync::Mutex<Stillpad>, work: impl FnOnce(&mut Stillpad)) -> bool {
+        match app.try_lock() {
+            Ok(mut app) => work(&mut app),
+            Err(std::sync::TryLockError::Poisoned(e)) => work(&mut e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        }
+        true
+    }
+}
+
+impl eframe::App for Shell {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !Self::with(&self.0, |app| app.logic(ctx, frame)) {
+            ctx.request_repaint();
+        }
+    }
+
+    fn on_exit(&mut self, #[cfg(not(target_os = "macos"))] _gl: Option<&eframe::glow::Context>) {
+        Self::with(&self.0, |app| app.leaving());
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if !Self::with(&self.0, |app| eframe::App::ui(app, ui, frame)) {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+impl Stillpad {
+    fn tabs(&self) -> Vec<usize> {
+        self.tabs_of(self.w.id)
+    }
+
+    fn tabs_of(&self, win: u64) -> Vec<usize> {
+        self.docs.iter().enumerate().filter(|(_, d)| d.win == win).map(|(i, _)| i).collect()
+    }
+
+    fn pane_tabs(&self, pane: u64) -> Vec<usize> {
+        let win = self.w.id;
+        self.docs.iter().enumerate().filter(|(_, d)| d.win == win && d.pane == pane).map(|(i, _)| i).collect()
+    }
+
+    fn pane_here(&self) -> u64 {
+        self.docs.get(self.active).filter(|d| d.win == self.w.id).map_or(self.w.focus, |d| d.pane)
+    }
+
+    fn new_pane(&mut self) -> u64 {
+        self.last_pane += 1;
+        self.last_pane
+    }
+
+    fn windows(&self) -> Vec<&Win> {
+        let mut all: Vec<&Win> = std::iter::once(&self.w).chain(&self.others).collect();
+        all.sort_by_key(|w| w.id);
+        all
+    }
+
+    fn first_window(&self) -> u64 {
+        self.others.iter().map(|w| w.id).fold(self.w.id, u64::min)
+    }
+
+    fn settle_active(&mut self) {
+        let win = self.w.id;
+        self.active = self
+            .index_of(self.w.active_id)
+            .filter(|i| self.docs[*i].win == win)
+            .or_else(|| self.tabs().first().copied())
+            .unwrap_or(0);
+    }
+
+    fn enter(&mut self, win: u64) -> bool {
+        if self.w.id == win {
+            return true;
+        }
+        let Some(k) = self.others.iter().position(|w| w.id == win) else { return false };
+        if let Some(id) = self.docs.get(self.active).filter(|d| d.win == self.w.id).map(|d| d.id) {
+            self.w.active_id = id;
+            self.sync_panes();
+        }
+        std::mem::swap(&mut self.w, &mut self.others[k]);
+        self.settle_active();
+        true
+    }
+
+    fn go_to(&mut self, i: usize) {
+        let (id, win) = (self.docs[i].id, self.docs[i].win);
+        if win == self.w.id {
+            self.active = i;
+        } else if let Some(w) = self.others.iter_mut().find(|w| w.id == win) {
+            w.active_id = id;
+            w.focus_editor = true;
+            self.raise = Some(win);
+        }
+    }
+
+    fn sync_panes(&mut self) {
+        let win = self.w.id;
+        let mut leaves = self.w.shown.ids();
+        if !leaves.contains(&self.w.focus) {
+            self.w.focus = leaves[0];
+        }
+        let home = self.w.focus;
+        for doc in self.docs.iter_mut().filter(|d| d.win == win) {
+            if !leaves.contains(&doc.pane) {
+                doc.pane = home;
+            }
+        }
+        leaves.retain(|pane| {
+            let empty = self.pane_tabs(*pane).is_empty();
+            if empty {
+                self.close_pane(*pane);
+            }
+            !empty
+        });
+        self.w.panes.retain(|p| leaves.contains(&p.id));
+        for id in leaves {
+            if !self.w.panes.iter().any(|p| p.id == id) {
+                self.w.panes.push(Pane::new(id));
+            }
+        }
+        self.w.focus = self.pane_here();
+        let (focus, active) = (self.w.focus, self.docs[self.active].id);
+        for k in 0..self.w.panes.len() {
+            let id = self.w.panes[k].id;
+            if id == focus {
+                self.w.panes[k].active = active;
+                continue;
+            }
+            let mine: Vec<u64> = self.pane_tabs(id).iter().map(|i| self.docs[*i].id).collect();
+            if !mine.contains(&self.w.panes[k].active) {
+                self.w.panes[k].active = mine.first().copied().unwrap_or(0);
+            }
+        }
+    }
+
+    fn close_pane(&mut self, pane: u64) {
+        if self.w.shown.is_split() {
+            let shown = std::mem::replace(&mut self.w.shown, Split::Pane(pane));
+            if let Some(rest) = shown.without(pane).0 {
+                self.w.shown = rest;
+            }
+        }
+    }
+
+    fn leave(&mut self, i: usize) -> Option<u64> {
+        let (id, pane) = (self.docs[i].id, self.docs[i].pane);
+        let mine = self.pane_tabs(pane);
+        let k = mine.iter().position(|j| *j == i)?;
+        let beside = mine.get(k + 1).or_else(|| k.checked_sub(1).and_then(|k| mine.get(k))).map(|j| self.docs[*j].id);
+        if let Some(p) = self.w.panes.iter_mut().find(|p| p.id == pane && p.active == id) {
+            p.active = beside.unwrap_or(0);
+        }
+        if i != self.active {
+            return self.docs.get(self.active).map(|d| d.id);
+        }
+        beside
+            .or_else(|| {
+                let near = self.w.shown.clone().without(pane).1?;
+                self.w.panes.iter().find(|p| p.id == near).map(|p| p.active).filter(|id| self.index_of(*id).is_some())
+            })
+            .or_else(|| self.tabs().into_iter().find(|j| *j != i).map(|j| self.docs[j].id))
+    }
+
+    fn drop_window(&mut self) {
+        let Some(k) = (0..self.others.len()).max_by_key(|k| self.others[*k].focused_at) else { return };
+        let first = self.first_window();
+        let next = self.others.remove(k);
+        let mut gone = std::mem::replace(&mut self.w, next);
+        if gone.id == 0 && HIDE_FIRST {
+            self.root_gone = true;
+        } else if gone.id == 0 {
+            let from = self.w.id;
+            for doc in self.docs.iter_mut().filter(|d| d.win == from) {
+                doc.win = 0;
+            }
+            gone.shown = self.w.shown.clone();
+            gone.panes = std::mem::take(&mut self.w.panes);
+            gone.active_id = self.w.active_id;
+            gone.focus = self.w.focus;
+            gone.dragging = None;
+            gone.press = None;
+            self.w = gone;
+        }
+        self.settle_active();
+        self.sync_panes();
+        if !self.windows().iter().any(|w| w.id == self.front) {
+            self.front = self.w.id;
+        }
+        if self.first_window() != first {
+            let (at, maximized) = self.windows().first().map_or((None, false), |w| (w.at, w.maximized));
+            self.settings.window = at.or(self.settings.window);
+            self.settings.maximized = maximized;
+            self.place_changed_at = Some(self.now());
+        }
+        self.w.focus_editor = true;
+        self.raise = Some(self.w.id);
+        self.windows_changed = true;
+        self.touch();
+    }
+
+    fn move_tab(&mut self, id: u64, to_win: u64, to: Drop) {
+        let Some(i) = self.index_of(id) else { return };
+        let back = self.w.id;
+        let (from_win, from_pane) = (self.docs[i].win, self.docs[i].pane);
+        let next = self.leave(i);
+        let pane = match to {
+            Drop::Tabs(pane, _) => pane,
+            _ => self.new_pane(),
+        };
+        self.docs[i].win = to_win;
+        self.docs[i].pane = pane;
+        let doc = self.docs.remove(i);
+        let at = match to {
+            Drop::Tabs(_, Some(before)) => self.index_of(before).unwrap_or(self.docs.len()),
+            _ => self.docs.len(),
+        };
+        self.docs.insert(at, doc);
+        match next.and_then(|n| self.index_of(n)).filter(|n| self.docs[*n].win == from_win) {
+            Some(n) => self.active = n,
+            None if to_win == from_win => self.active = self.index_of(id).unwrap_or(0),
+            None => self.drop_window(),
+        }
+        if to_win != from_win && self.w.id == from_win {
+            self.sync_panes();
+        }
+        let Some(i) = self.index_of(id) else { return };
+        let win = self.docs[i].win;
+        if self.enter(win) {
+            self.active = self.index_of(id).unwrap_or(0);
+            self.docs[i].pane = pane;
+            if let Drop::Pane(target, side) = to {
+                if !self.w.shown.put(target, pane, side) {
+                    self.docs[i].pane = if win == from_win { from_pane } else { self.w.focus };
+                }
+            }
+            self.sync_panes();
+            self.w.focus_editor = true;
+        }
+        if win != back {
+            self.raise = Some(win);
+            self.windows_changed = true;
+        }
+        self.enter(back);
+        self.repaint_all = true;
+        self.touch();
+    }
+
+    fn tear_out(&mut self, id: u64, ctx: &egui::Context, pos: egui::Pos2) {
+        let (inner, native) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().native_pixels_per_point));
+        let native = native.unwrap_or(1.0);
+        let px = native * ctx.zoom_factor();
+        let size = self.w.at.map_or_else(|| ctx.content_rect().size(), |p| Vec2::new(p.width, p.height));
+        let corner = inner.map_or(egui::Pos2::ZERO, |r| r.min + pos.to_vec2() - Vec2::new(ICON_SLOT + 60.0, TAB_BAR_HEIGHT / 2.0));
+        self.last_win += 1;
+        let mut win = Win::new(self.last_win);
+        win.born = Some(Place {
+            x: (corner.x * px).round() as i32,
+            y: (corner.y * px).round() as i32,
+            width: size.x.max(MIN_WIDTH),
+            height: size.y.max(MIN_HEIGHT),
+            scale: native,
+        });
+        win.at = win.born;
+        win.born_from_drag = inner.is_some();
+        let pane = self.new_pane();
+        win.shown = Split::Pane(pane);
+        win.focus = pane;
+        win.active_id = id;
+        let new = win.id;
+        self.others.push(win);
+        self.move_tab(id, new, Drop::Tabs(pane, None));
+        self.raise = None;
+    }
+
+    fn drop_at(&self, w: &Win, pos: egui::Pos2, id: u64) -> Drop {
+        let before = |p: &Pane| p.tab_rects.iter().find(|(_, r)| pos.x < r.center().x).map(|(id, _)| *id);
+        if pos.y < TAB_BAR_HEIGHT {
+            let away = |p: &Pane| (p.strip.left() - pos.x).max(pos.x - p.strip.right()).max(0.0);
+            let near = w.panes.iter().filter(|p| p.in_bar).min_by(|a, b| away(a).total_cmp(&away(b)));
+            return near.map_or(Drop::Nothing, |p| Drop::Tabs(p.id, before(p)));
+        }
+        let Some(p) = w.panes.iter().find(|p| p.rect.expand2(Vec2::new(TAB_TOP / 2.0, 0.0)).contains(pos)) else { return Drop::Nothing };
+        if pos.y < p.body.top() {
+            return Drop::Tabs(p.id, before(p));
+        }
+        let side = nearest_side(p.body, pos);
+        let half = half_of(p.body, side);
+        let alone = !self.docs.iter().any(|d| d.win == w.id && d.pane == p.id && d.id != id);
+        if half.width() < PANE_WIDE || half.height() < PANE_TALL || alone {
+            return Drop::Nothing;
+        }
+        Drop::Pane(p.id, side)
+    }
+
+    fn window_under(&self, ctx: &egui::Context, pos: egui::Pos2, id: u64) -> Option<(u64, Drop)> {
+        let at = self.w.screen?.min + pos.to_vec2() * self.w.px;
+        if !ours_at(at) {
+            return None;
+        }
+        let mut others: Vec<&Win> = self.others.iter().filter(|w| w.screen.is_some_and(|s| s.contains(at))).collect();
+        others.sort_by_key(|w| std::cmp::Reverse(w.focused_at));
+        let hidden = |w: &Win| ctx.input(|i| i.raw.viewports.get(&viewport_of(w.id)).and_then(|v| v.minimized).unwrap_or(false));
+        let w = others.into_iter().find(|w| !hidden(w))?;
+        let local = ((at - w.screen?.min) / w.px).to_pos2();
+        Some((w.id, self.drop_at(w, local, id)))
+    }
+
+    fn drop_for(&self, ctx: &egui::Context, pos: egui::Pos2, id: u64) -> (u64, Drop) {
+        let me = self.w.id;
+        let own = ctx.content_rect();
+        if own.contains(pos) {
+            return (me, self.drop_at(&self.w, pos, id));
+        }
+        if let Some(hit) = self.window_under(ctx, pos, id) {
+            return hit;
+        }
+        if own.expand(DRAG_SLACK).contains(pos) {
+            let inside = own.shrink(1.0).clamp(pos);
+            return (me, if pos.y < TAB_BAR_HEIGHT { self.drop_at(&self.w, inside, id) } else { Drop::Nothing });
+        }
+        (me, if self.tabs().len() > 1 { Drop::NewWindow } else { Drop::Nothing })
+    }
+
+    fn before_press(&mut self) {
+        let Some(active) = self.w.press else { return };
+        if let Some(i) = self.index_of(active).filter(|i| self.docs[*i].win == self.w.id) {
+            self.active = i;
+            self.sync_panes();
+        }
+    }
+
+    fn reorder(&mut self, id: u64, pane: u64, x: f32) {
+        let ids: Vec<u64> = self.pane_tabs(pane).iter().map(|i| self.docs[*i].id).collect();
+        let Some(rects) = self.w.panes.iter().find(|p| p.id == pane).map(|p| &p.tab_rects) else { return };
+        let Some(target) = rects.iter().find(|(_, r)| x < r.right()).or(rects.last()).map(|r| r.0) else { return };
+        let (Some(from), Some(to)) = (ids.iter().position(|i| *i == id), ids.iter().position(|i| *i == target)) else { return };
+        if from == to {
+            return;
+        }
+        let active_id = self.docs[self.active].id;
+        let Some(i) = self.index_of(id) else { return };
+        let doc = self.docs.remove(i);
+        let at = self.index_of(target).map_or(self.docs.len(), |j| j + usize::from(to > from));
+        self.docs.insert(at, doc);
+        self.active = self.index_of(active_id).unwrap_or(at);
+        self.touch();
+    }
+
+    fn handle_drag(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+            self.w.press = None;
+            self.w.drag_off = false;
+        }
+        let me = self.w.id;
+        let Some((id, dropped)) = self.w.dragging.take() else {
+            if !self.w.drag_off && self.drag.is_some_and(|d| self.docs.iter().any(|doc| doc.id == d.id && doc.win == me)) {
+                self.before_press();
+                self.w.drag_off = true;
+                self.end_drag();
+            }
+            return;
+        };
+        let Some(pos) = ctx.pointer_interact_pos().filter(|_| !self.w.drag_off && !self.has_dialog()) else {
+            self.end_drag();
+            return;
+        };
+        let (win, to) = self.drop_for(ctx, pos, id);
+        let home = self.index_of(id).map(|i| self.docs[i].pane);
+        let own_strip = win == me && matches!(to, Drop::Tabs(pane, _) if Some(pane) == home);
+        if own_strip {
+            if let Some(i) = self.index_of(id) {
+                self.active = i;
+                self.w.focus_editor = true;
+            }
+            self.reorder(id, home.unwrap_or(0), pos.x);
+        } else {
+            self.before_press();
+        }
+        if !dropped {
+            let drag = Some(Drag { id, win, to });
+            if self.drag != drag {
+                self.drag = drag;
+                self.repaint_all = !self.others.is_empty();
+                ctx.request_repaint();
+            }
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            return;
+        }
+        self.end_drag();
+        self.w.press = None;
+        match to {
+            Drop::Nothing => {}
+            Drop::NewWindow => self.tear_out(id, ctx, pos),
+            _ if own_strip => {}
+            _ => self.move_tab(id, win, to),
+        }
+        ctx.request_repaint();
+    }
+
+    fn end_drag(&mut self) {
+        if self.drag.take().is_some() {
+            self.repaint_all = true;
+        }
+    }
+
+    fn paint_drop(&self, ctx: &egui::Context) {
+        let Some(drag) = self.drag else { return };
+        let p = palette(ctx.theme());
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+        if drag.win == self.w.id {
+            match drag.to {
+                Drop::Pane(target, side) => {
+                    if let Some(pane) = self.w.panes.iter().find(|p| p.id == target) {
+                        let half = half_of(pane.body, side).shrink(4.0);
+                        painter.rect_filled(half, 8.0, p.accent.gamma_multiply(0.22));
+                        painter.rect_stroke(half, 8.0, Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+                    }
+                }
+                Drop::Tabs(target, before) if !self.docs.iter().any(|d| d.id == drag.id && d.win == self.w.id && d.pane == target) => {
+                    if let Some(pane) = self.w.panes.iter().find(|p| p.id == target) {
+                        let x = before
+                            .and_then(|id| pane.tab_rects.iter().find(|r| r.0 == id).map(|r| r.1.left()))
+                            .or(pane.tab_rects.last().map(|r| r.1.right()))
+                            .unwrap_or(pane.strip.left())
+                            .clamp(pane.strip.left(), pane.strip.right().max(pane.strip.left()));
+                        let line = [egui::pos2(x, pane.strip.top() + 8.0), egui::pos2(x, pane.strip.bottom())];
+                        painter.line_segment(line, Stroke::new(2.0, p.accent));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(doc) = self.docs.iter().find(|d| d.id == drag.id && d.win == self.w.id) else { return };
+        let on_strip = drag.win == self.w.id && matches!(drag.to, Drop::Tabs(pane, _) if pane == doc.pane);
+        let Some(pos) = ctx.pointer_interact_pos().filter(|_| !on_strip) else { return };
+        let mut name = doc.name();
+        if name.chars().count() > 32 {
+            name = name.chars().take(31).chain(['…']).collect();
+        }
+        let galley = painter.layout_no_wrap(name, FontId::proportional(13.0), p.text);
+        let rect = egui::Rect::from_min_size(pos + Vec2::new(12.0, 10.0), galley.size() + Vec2::new(20.0, 12.0));
+        painter.rect_filled(rect, 6.0, p.bar);
+        painter.rect_stroke(rect, 6.0, Stroke::new(1.0, p.outline), egui::StrokeKind::Inside);
+        painter.galley(rect.min + Vec2::new(10.0, 6.0), galley, p.text);
+    }
+
+    fn side_gap(&self) -> f32 {
+        if self.settings.line_numbers { 0.0 } else { TAB_TOP }
+    }
+
+    fn lay_panes(&mut self, area: egui::Rect, bar: egui::Rect) {
+        let mut rects = Vec::new();
+        self.w.shown.rects(area, self.side_gap(), &mut rects);
+        let gap = bar.left() - area.left();
+        for (id, rect) in rects {
+            let Some(p) = self.w.panes.iter_mut().find(|p| p.id == id) else { continue };
+            let left = if rect.left() <= area.left() { bar.left() } else { rect.left() + gap };
+            let right = if rect.right() >= area.right() { bar.right() } else { rect.right() - 4.0 };
+            p.rect = rect;
+            p.in_bar = rect.top() <= area.top() && (!self.w.shown.is_split() || right - left >= TAB_MIN_WIDTH + PLUS_WIDTH);
+            if p.in_bar {
+                p.strip = egui::Rect::from_min_max(egui::pos2(left, bar.top()), egui::pos2(right.max(left + PLUS_WIDTH), bar.bottom()));
+                p.body = rect;
+            } else {
+                (p.strip, p.body) = rect.split_top_bottom_at_y(rect.top() + TAB_BAR_HEIGHT.min(rect.height()));
+                p.strip.min.x += gap.min((rect.width() - TAB_MIN_WIDTH - PLUS_WIDTH).max(0.0));
+            }
+        }
+    }
+
+    fn panes(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = palette(ctx.theme());
+        let area = ui.max_rect();
+        self.sync_panes();
+        self.lay_panes(area, self.w.bar);
+        if !self.w.shown.is_split() {
+            self.w.float_shift = Vec2::ZERO;
+            self.editor(ui, self.active, true);
+            return;
+        }
+        let me = self.w.id;
+        let lower: Vec<u64> = self.w.panes.iter().filter(|p| !p.in_bar).map(|p| p.id).collect();
+        for id in lower {
+            let Some(row) = self.w.panes.iter().find(|p| p.id == id).map(|p| p.rect.with_max_y(p.body.top())) else { continue };
+            ui.painter().rect_filled(row, 0.0, p.bar);
+            self.move_window(ui, row, ("drag", id));
+            self.tab_strip(ui, id);
+            if self.w.id != me {
+                return;
+            }
+        }
+        self.sync_panes();
+        self.lay_panes(area, self.w.bar);
+        if self.w.find_open {
+            self.refresh_find();
+        }
+        let focus = self.w.focus;
+        let mut pressed = None;
+        let parts: Vec<(u64, egui::Rect, egui::Rect)> = self.w.panes.iter().map(|p| (p.active, p.rect, p.body)).collect();
+        for (doc, rect, body) in parts {
+            let Some(i) = self.index_of(doc) else { continue };
+            let live = self.docs[i].pane == focus;
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("pane", self.docs[i].pane)));
+            inner.set_clip_rect(body.intersect(ui.clip_rect()));
+            if body.height() > 1.0 && self.editor(&mut inner, i, live) {
+                pressed = Some(doc);
+            }
+            if live {
+                let shift = area.max - rect.max;
+                self.w.float_shift = Vec2::new(shift.x.min((area.width() - FLOAT_WIDE).max(0.0)), shift.y);
+            }
+        }
+        let mut bars = Vec::new();
+        self.w.shown.bars(area, self.side_gap(), &mut Vec::new(), &mut bars);
+        for bar in bars {
+            let line = if bar.down {
+                egui::Rect::from_min_max(egui::pos2(bar.area.left(), bar.line), egui::pos2(bar.area.right(), bar.line))
+            } else {
+                egui::Rect::from_min_max(egui::pos2(bar.line, bar.area.top()), egui::pos2(bar.line, bar.area.bottom()))
+            };
+            let grip = line.expand2(if bar.down { Vec2::new(0.0, 3.0) } else { Vec2::new(TAB_TOP / 2.0, 0.0) });
+            let sense = if self.has_dialog() { Sense::hover() } else { Sense::click_and_drag() };
+            let icon = if bar.down { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal };
+            let resp = ui.interact(grip, egui::Id::unique(("pane-bar", self.w.id, &bar.path)), sense).on_hover_cursor(icon);
+            if resp.hovered() || resp.dragged() {
+                ui.painter().line_segment([line.min, line.max], Stroke::new(3.0, p.accent));
+            }
+            let len = if bar.down { bar.area.height() } else { bar.area.width() }.max(1.0);
+            let wanted = if resp.double_clicked() {
+                Some(0.5)
+            } else if resp.dragged() {
+                resp.interact_pointer_pos().map(|pos| {
+                    let along = if bar.down { pos.y - bar.area.top() } else { pos.x - bar.area.left() };
+                    let least = (PANE_LEAST / len).min(0.5);
+                    (along / len).clamp(least, 1.0 - least).clamp(0.02, 0.98)
+                })
+            } else {
+                None
+            };
+            if let (Some(wanted), Some(at)) = (wanted, self.w.shown.at_mut(&bar.path)) {
+                if *at != wanted {
+                    *at = wanted;
+                    self.touch();
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if let Some(i) = pressed.and_then(|id| self.index_of(id)).filter(|i| *i != self.active) {
+            self.active = i;
+            self.sync_panes();
+            ctx.request_repaint();
+        }
+    }
+
+    fn child(&mut self, ui: &mut egui::Ui, win: u64) {
+        self.guarded(|app| {
+            if app.enter(win) {
+                let ctx = ui.ctx().clone();
+                app.track_window(&ctx);
+                app.handle_close(&ctx);
+                app.note_focus(&ctx);
+                app.draw_window(ui, None);
+            }
+        });
+    }
+
+    fn show_others(&self, ctx: &egui::Context) {
+        let Some(me) = &self.me else { return };
+        for w in std::iter::once(&self.w).chain(&self.others).filter(|w| w.id != 0) {
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title(APP_NAME)
+                .with_inner_size(w.born.map_or([960.0, 640.0], |p| [p.width, p.height]))
+                .with_min_inner_size([MIN_WIDTH, MIN_HEIGHT])
+                .with_maximized(w.born_maximized)
+                .with_drag_and_drop(true)
+                .with_decorations(false)
+                .with_active(w.born_from_drag);
+            if let Some(p) = w.born.filter(|_| cfg!(windows) || w.born_from_drag) {
+                builder = builder.with_position(egui::pos2(p.x as f32, p.y as f32) / p.scale);
+            }
+            let (me, win) = (me.clone(), w.id);
+            ctx.show_viewport_deferred(viewport_of(win), builder, move |ui, _| {
+                if let Some(app) = me.upgrade() {
+                    if !Shell::with(&app, |app| app.child(ui, win)) {
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+        }
+    }
+
+    fn note_focus(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused && self.front != self.w.id {
+            self.front = self.w.id;
+        }
+        if focused && !self.w.was_focused {
+            self.focus_count += 1;
+            self.w.focused_at = self.focus_count;
+            let reloaded = self.reload_changed();
+            self.after_reload(reloaded);
+        }
+        if !focused && self.w.was_focused {
+            self.flush_session();
+        }
+        self.w.was_focused = focused;
+    }
+
+    fn after_frame(&mut self, ctx: &egui::Context) {
+        let s = &self.settings;
+        let look = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (self.has_dialog(), self.front, s.line_numbers, s.line_wrap, s.show_whitespace, s.status_bar, s.font_size, s.tab_size).hash(&mut h);
+            (s.scheme.key(), s.auto_save, s.close_with_last_tab, s.match_case, s.update_asked, self.downloading, &s.latest_release).hash(&mut h);
+            h.finish()
+        };
+        let changed = std::mem::replace(&mut self.look, look) != look;
+        if (changed || std::mem::take(&mut self.repaint_all)) && !self.others.is_empty() {
+            for w in std::iter::once(&self.w).chain(&self.others) {
+                ctx.request_repaint_of(viewport_of(w.id));
+            }
+        }
+        if std::mem::take(&mut self.windows_changed) {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if let Some(win) = self.raise.take().filter(|win| self.windows().iter().any(|w| w.id == *win)) {
+            ctx.send_viewport_cmd_to(viewport_of(win), ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(viewport_of(win), ViewportCommand::Focus);
+            ctx.request_repaint_of(viewport_of(win));
+        }
+    }
+
+    fn saved_windows(&self) -> Vec<SavedWin> {
+        let all = self.windows();
+        if all.len() == 1 && !self.w.shown.is_split() {
+            return Vec::new();
+        }
+        all.into_iter()
+            .map(|w| {
+                let here = w.id == self.w.id;
+                let active = if here { self.docs.get(self.active).map_or(0, |d| d.id) } else { w.active_id };
+                let top = |pane: u64| {
+                    let focused = self.index_of(active).filter(|i| self.docs[*i].win == w.id && self.docs[*i].pane == pane);
+                    focused.or_else(|| w.panes.iter().find(|p| p.id == pane).and_then(|p| self.index_of(p.active)))
+                };
+                let mut layout = String::new();
+                w.shown.write(&top, &mut layout);
+                SavedWin { id: w.id, at: w.at, maximized: w.maximized, active: self.index_of(active).unwrap_or(0), layout, panes: w.shown.ids() }
+            })
+            .collect()
+    }
+
+    fn session(&self) -> std::io::Result<Vec<u8>> {
+        let windows = self.saved_windows();
+        let active = windows.first().map_or(self.active, |w| w.active);
+        session_bytes(&self.docs, active, &windows)
+    }
+
+    fn save_tabs(&self) -> std::io::Result<()> {
+        write_session(&session_path(), &self.session()?)
+    }
+
+    fn restore_windows(&mut self, saved: Vec<SavedWin>, first_id: u64) {
+        let id_at = |tab: usize| u64::try_from(tab).ok().and_then(|t| first_id.checked_add(t)).and_then(|t| t.checked_add(1));
+        for doc in &mut self.docs {
+            if doc.win as usize >= saved.len() {
+                doc.win = 0;
+            }
+        }
+        let mut wins = Vec::new();
+        for (n, s) in saved.into_iter().enumerate() {
+            let n = n as u64;
+            let mine: Vec<u64> = self.docs.iter().filter(|d| d.win == n).map(|d| d.id).collect();
+            let Some(first) = mine.first().copied() else { continue };
+            let id = wins.len() as u64;
+            for doc in self.docs.iter_mut().filter(|d| d.win == n) {
+                doc.win = id;
+            }
+            let mut w = Win::new(id);
+            let mut leaves: Vec<(u64, Option<u64>)> = Vec::new();
+            let mut last = self.last_pane;
+            let shown = Split::read(&s.layout, &mut |tab| {
+                last += 1;
+                leaves.push((last, id_at(tab).filter(|id| mine.contains(id))));
+                last
+            });
+            if shown.is_none() {
+                leaves.truncate(1);
+            }
+            if leaves.is_empty() {
+                last += 1;
+                leaves.push((last, None));
+            }
+            self.last_pane = last;
+            w.shown = shown.unwrap_or(Split::Pane(leaves[0].0));
+            for doc in self.docs.iter_mut().filter(|d| d.win == id) {
+                let told = usize::try_from(doc.pane).ok().and_then(|n| leaves.get(n));
+                let top = leaves.iter().find(|l| l.1 == Some(doc.id));
+                doc.pane = told.or(top).unwrap_or(&leaves[0]).0;
+            }
+            w.active_id = id_at(s.active).filter(|id| mine.contains(id)).unwrap_or(first);
+            w.focus = leaves[0].0;
+            for (pane, active) in leaves {
+                let mut p = Pane::new(pane);
+                p.active = active.unwrap_or(0);
+                w.panes.push(p);
+            }
+            w.at = s.at;
+            w.maximized = s.maximized;
+            if id == 0 {
+                w.at = self.settings.window;
+                w.maximized = self.settings.maximized;
+            }
+            w.born = w.at;
+            w.born_maximized = w.maximized;
+            wins.push(w);
+        }
+        if wins.is_empty() {
+            for doc in &mut self.docs {
+                doc.pane = 0;
+            }
+            return;
+        }
+        self.last_win = wins.len() as u64 - 1;
+        self.w = wins.remove(0);
+        self.others = wins;
+        self.settle_active();
+        self.sync_panes();
+        for win in 1..=self.last_win {
+            if self.enter(win) {
+                self.sync_panes();
+            }
+        }
+        self.enter(0);
+    }
+}
+
+#[cfg(windows)]
+struct ParentWindow(std::num::NonZeroIsize);
+
+#[cfg(windows)]
+impl winit::raw_window_handle::HasWindowHandle for ParentWindow {
+    fn window_handle(&self) -> Result<winit::raw_window_handle::WindowHandle<'_>, winit::raw_window_handle::HandleError> {
+        let raw = winit::raw_window_handle::Win32WindowHandle::new(self.0);
+        Ok(unsafe { winit::raw_window_handle::WindowHandle::borrow_raw(raw.into()) })
+    }
+}
+
+#[cfg(windows)]
+impl winit::raw_window_handle::HasDisplayHandle for ParentWindow {
+    fn display_handle(&self) -> Result<winit::raw_window_handle::DisplayHandle<'_>, winit::raw_window_handle::HandleError> {
+        Ok(winit::raw_window_handle::DisplayHandle::windows())
+    }
+}
+
+fn file_box(frame: Option<&eframe::Frame>) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new();
+    if let Some(frame) = frame {
+        return dialog.set_parent(frame);
+    }
+    #[cfg(windows)]
+    if let Some(window) = std::num::NonZeroIsize::new(unsafe { GetActiveWindow() }) {
+        return dialog.set_parent(&ParentWindow(window));
+    }
+    dialog
+}
+
+#[cfg(all(windows, not(test)))]
+#[repr(C)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    #[cfg(not(test))]
+    fn WindowFromPoint(at: WinPoint) -> isize;
+    #[cfg(not(test))]
+    fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
+    fn EnumThreadWindows(thread: u32, each: unsafe extern "system" fn(isize, isize) -> i32, extra: isize) -> i32;
+    fn IsWindowVisible(window: isize) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
+#[cfg(all(windows, not(test)))]
+fn ours_at(at: egui::Pos2) -> bool {
+    let mut process = 0;
+    let found = unsafe {
+        let window = WindowFromPoint(WinPoint { x: at.x as i32, y: at.y as i32 });
+        window != 0 && GetWindowThreadProcessId(window, &mut process) != 0
+    };
+    found && process == std::process::id()
+}
+
+#[cfg(any(not(windows), test))]
+fn ours_at(_at: egui::Pos2) -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn set_all_window_icons() {
+    unsafe extern "system" fn each(window: isize, _: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(window) != 0 && GetWindow(window, 4) == 0 {
+                give_icons(window);
+            }
+        }
+        1
+    }
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), each, 0) };
+}
+
+#[cfg(not(windows))]
+fn set_all_window_icons() {}
+
+struct Win {
+    id: u64,
+    shown: Split,
+    active_id: u64,
+    focus: u64,
+    at: Option<Place>,
+    maximized: bool,
+    born: Option<Place>,
+    born_maximized: bool,
+    born_from_drag: bool,
+    screen: Option<egui::Rect>,
+    px: f32,
+    panes: Vec<Pane>,
+    bar: egui::Rect,
+    pace: Pace,
+    float_shift: Vec2,
+    focused_at: u64,
+    press: Option<u64>,
+    dragging: Option<(u64, bool)>,
+    drag_off: bool,
     theme_open: bool,
     scheme_open: bool,
-    allow_close: bool,
-    errors: Vec<String>,
     focus_editor: bool,
-    started: std::time::Instant,
-    edited_at: std::collections::HashMap<u64, f64>,
-    auto_paused: std::collections::HashSet<u64>,
-    conflict: Option<u64>,
-    convert: Option<(u64, PathBuf, bool)>,
-    pending: Option<FileAction>,
-    use_session: bool,
-    recovery_files: Vec<PathBuf>,
-    keeping: Option<(std::thread::JoinHandle<std::io::Result<Vec<PathBuf>>>, bool)>,
-    keep_bytes: usize,
-    session_changed: bool,
-    session_saved_at: f64,
-    session_failed: bool,
-    incoming: Incoming,
     was_focused: bool,
     placed: bool,
-    place_changed_at: Option<f64>,
     last_title: String,
     icon: Option<(usize, egui::TextureHandle)>,
     on_edge: bool,
@@ -1628,58 +2745,40 @@ struct Stillpad {
     goto_select_all: bool,
     reveal: Option<(u64, usize)>,
     zoom_acc: f32,
-    tab_wheel: f32,
-    tab_seen: u64,
-    tabs_before: Option<Vec<(u64, String)>>,
-    tab_born: std::collections::HashMap<u64, f64>,
-    tab_ghosts: Vec<TabGhost>,
     bar_clicked_at: f64,
-    widest: (u64, usize),
     place_key: (u64, usize, usize, usize),
     place: (usize, usize, usize),
     editor_select: Option<(u64, usize, usize)>,
-    files_checked_at: f64,
-    conflict_close: bool,
-    message_since: Option<f64>,
-    crashed: bool,
     held: Vec<egui::Event>,
 }
 
-impl Stillpad {
-    fn new(files: Vec<PathBuf>, use_session: bool, incoming: Incoming, notice: Option<String>) -> Self {
-        let mut app = Self {
-            docs: Vec::new(),
-            active: 0,
-            next_id: 0,
-            asking: None,
-            quit: false,
-            settings: Settings::load(),
-            update_result: Arc::default(),
-            update_started: false,
-            update_download: Arc::default(),
-            downloading: false,
+impl Win {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            shown: Split::Pane(0),
+            active_id: 0,
+            focus: 0,
+            at: None,
+            maximized: false,
+            born: None,
+            born_maximized: false,
+            born_from_drag: false,
+            screen: None,
+            px: 1.0,
+            panes: Vec::new(),
+            bar: egui::Rect::ZERO,
+            pace: Pace { size: Vec2::ZERO, drawn: std::time::Instant::now(), resized: None },
+            float_shift: Vec2::ZERO,
+            focused_at: 0,
+            press: None,
+            dragging: None,
+            drag_off: false,
             theme_open: false,
             scheme_open: false,
-            allow_close: false,
-            errors: Vec::new(),
             focus_editor: true,
-            started: std::time::Instant::now(),
-            edited_at: std::collections::HashMap::new(),
-            auto_paused: std::collections::HashSet::new(),
-            conflict: None,
-            convert: None,
-            pending: None,
-            use_session,
-            recovery_files: Vec::new(),
-            keeping: None,
-            keep_bytes: 0,
-            session_changed: false,
-            session_saved_at: f64::NEG_INFINITY,
-            session_failed: false,
-            incoming,
             was_focused: true,
             placed: false,
-            place_changed_at: None,
             last_title: String::new(),
             icon: None,
             on_edge: false,
@@ -1700,21 +2799,117 @@ impl Stillpad {
             goto_select_all: false,
             reveal: None,
             zoom_acc: 0.0,
-            tab_wheel: 0.0,
-            tab_seen: u64::MAX,
-            tabs_before: None,
-            tab_born: std::collections::HashMap::new(),
-            tab_ghosts: Vec::new(),
             bar_clicked_at: f64::NEG_INFINITY,
-            widest: (0, 0),
             place_key: (0, 0, 0, 0),
             place: (1, 1, 0),
             editor_select: None,
+            held: Vec::new(),
+        }
+    }
+}
+
+struct Stillpad {
+    docs: Vec<Doc>,
+    active: usize,
+    next_id: u64,
+    asking: Option<u64>,
+    quit: bool,
+    settings: Settings,
+    update_result: Arc<std::sync::Mutex<Option<String>>>,
+    update_started: bool,
+    update_download: Arc<std::sync::Mutex<Option<Result<PathBuf, String>>>>,
+    downloading: bool,
+    allow_close: bool,
+    errors: Vec<String>,
+    started: std::time::Instant,
+    edited_at: std::collections::HashMap<u64, f64>,
+    auto_paused: std::collections::HashSet<u64>,
+    conflict: Option<u64>,
+    convert: Option<(u64, PathBuf, bool)>,
+    pending: Option<FileAction>,
+    use_session: bool,
+    recovery_files: Vec<PathBuf>,
+    keeping: Option<(std::thread::JoinHandle<std::io::Result<Vec<PathBuf>>>, bool)>,
+    keep_bytes: usize,
+    session_changed: bool,
+    session_saved_at: f64,
+    session_failed: bool,
+    incoming: Incoming,
+    place_changed_at: Option<f64>,
+    files_checked_at: f64,
+    conflict_close: bool,
+    message_since: Option<f64>,
+    crashed: bool,
+    w: Win,
+    others: Vec<Win>,
+    last_win: u64,
+    last_pane: u64,
+    front: u64,
+    focus_count: u64,
+    root_gone: bool,
+    root_hidden: bool,
+    me: Option<std::sync::Weak<std::sync::Mutex<Stillpad>>>,
+    drag: Option<Drag>,
+    raise: Option<u64>,
+    windows_changed: bool,
+    repaint_all: bool,
+    look: u64,
+}
+
+impl Stillpad {
+    fn new(files: Vec<PathBuf>, use_session: bool, incoming: Incoming, notice: Option<String>) -> Self {
+        let settings = Settings::load();
+        let mut first = Win::new(0);
+        first.at = settings.window;
+        first.maximized = settings.maximized;
+        first.born = first.at;
+        first.born_maximized = first.maximized;
+        let mut app = Self {
+            docs: Vec::new(),
+            active: 0,
+            next_id: 0,
+            asking: None,
+            quit: false,
+            settings,
+            update_result: Arc::default(),
+            update_started: false,
+            update_download: Arc::default(),
+            downloading: false,
+            allow_close: false,
+            errors: Vec::new(),
+            started: std::time::Instant::now(),
+            edited_at: std::collections::HashMap::new(),
+            auto_paused: std::collections::HashSet::new(),
+            conflict: None,
+            convert: None,
+            pending: None,
+            use_session,
+            recovery_files: Vec::new(),
+            keeping: None,
+            keep_bytes: 0,
+            session_changed: false,
+            session_saved_at: f64::NEG_INFINITY,
+            session_failed: false,
+            incoming,
+            place_changed_at: None,
             files_checked_at: f64::NEG_INFINITY,
             conflict_close: false,
             message_since: None,
             crashed: false,
-            held: Vec::new(),
+            w: first,
+            others: Vec::new(),
+            last_win: 0,
+            last_pane: 0,
+            front: 0,
+            focus_count: 0,
+            root_gone: false,
+            root_hidden: false,
+            me: None,
+            drag: None,
+            raise: None,
+            windows_changed: false,
+            repaint_all: false,
+            look: 0,
         };
         if let Some(n) = notice {
             app.say(n);
@@ -1736,9 +2931,10 @@ impl Stillpad {
                 app.say(n);
             }
             match loaded {
-                Ok(Some((docs, active, missing))) => {
+                Ok(Some(Loaded { docs, active, missing, windows })) => {
                     app.docs = docs;
                     app.active = active;
+                    app.restore_windows(windows, 0);
                     if !missing.is_empty() {
                         app.say(format!(
                             "These files were open last time but couldn't be opened again:\n\n{}",
@@ -1762,6 +2958,7 @@ impl Stillpad {
         if app.docs.is_empty() {
             app.new_tab();
         }
+        app.sync_panes();
         app
     }
 
@@ -1844,7 +3041,7 @@ impl Stillpad {
                 self.save_place();
                 self.session_changed = false;
                 self.allow_close = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
                 exit_soon();
             }
             Err(e) => {
@@ -1901,7 +3098,7 @@ impl Stillpad {
         self.save_place();
         self.seal_incoming();
         self.mark_gone();
-        save_session(&self.docs, self.active)
+        self.save_tabs()
     }
 
     fn keep_recovery(&mut self) -> std::io::Result<()> {
@@ -1952,7 +3149,7 @@ impl Stillpad {
     fn start_keeping(&mut self) -> std::io::Result<()> {
         let session = self.use_session;
         let job: Box<dyn FnOnce() -> std::io::Result<Vec<PathBuf>> + Send> = if session {
-            let bytes = session_bytes(&self.docs, self.active)?;
+            let bytes = self.session()?;
             self.keep_bytes = bytes.len();
             let path = session_path();
             Box::new(move || write_session(&path, &bytes).map(|_| Vec::new()))
@@ -2045,9 +3242,13 @@ impl Stillpad {
         if batches.is_empty() {
             return;
         }
+        let back = self.w.id;
+        self.enter(self.front);
+        self.raise = Some(self.w.id);
         self.open_batches(batches);
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.enter(back);
+        self.repaint_all = true;
+        ctx.request_repaint();
     }
 
     fn seal_incoming(&mut self) {
@@ -2071,6 +3272,7 @@ impl Stillpad {
             doc.check_gone();
         }
         if self.docs.iter().map(|d| d.gone || d.emptied).ne(before) {
+            self.repaint_all = true;
             self.touch();
         }
     }
@@ -2103,14 +3305,16 @@ impl Stillpad {
             gone |= doc.emptied != was_emptied;
         }
         if gone {
+            self.repaint_all = true;
             self.touch();
         }
-        self.after_reload(ctx, reloaded);
+        self.after_reload(reloaded);
         let took = self.now() - now;
         self.files_checked_at = now + took + (took * 9.0).min(FILE_CHECK_MAX - FILE_CHECK);
     }
 
-    fn after_reload(&mut self, _ctx: &egui::Context, reloaded: Vec<(u64, bool)>) {
+    fn after_reload(&mut self, reloaded: Vec<(u64, bool)>) {
+        self.repaint_all |= !reloaded.is_empty();
         for (id, was_mixed) in reloaded {
             self.edited_at.remove(&id);
             self.auto_paused.remove(&id);
@@ -2123,7 +3327,7 @@ impl Stillpad {
     }
 
     fn track_window(&mut self, ctx: &egui::Context) {
-        if !self.use_session || self.allow_close || self.quit {
+        if self.allow_close || self.quit {
             return;
         }
         let (outer, inner, ppp, maximized, minimized) = ctx.input(|i| {
@@ -2132,14 +3336,20 @@ impl Stillpad {
         });
         let (Some(outer), Some(inner), Some(ppp)) = (outer, inner, ppp) else { return };
         let px = ppp * ctx.zoom_factor();
+        self.w.screen = Some(egui::Rect::from_min_max(inner.min * px, inner.max * px));
+        self.w.px = px;
         if minimized || outer.min.x * px <= -32000.0 || outer.min.y * px <= -32000.0 {
             return;
         }
-        if !std::mem::replace(&mut self.placed, true) {
+        if !self.use_session {
+            return;
+        }
+        if !std::mem::replace(&mut self.w.placed, true) {
             self.fix_start_place(ctx, outer.min * px, px, maximized);
             return;
         }
-        let mut window = self.settings.window;
+        let first = self.w.id == self.first_window();
+        let mut window = if first { self.settings.window } else { self.w.at };
         if !maximized {
             window = Some(Place {
                 x: (outer.min.x * px).round() as i32,
@@ -2149,7 +3359,12 @@ impl Stillpad {
                 scale: ppp,
             });
         }
-        if window != self.settings.window || maximized != self.settings.maximized {
+        if !first && (window != self.w.at || maximized != self.w.maximized) {
+            self.touch();
+        }
+        self.w.at = window;
+        self.w.maximized = maximized;
+        if first && (window != self.settings.window || maximized != self.settings.maximized) {
             self.settings.window = window;
             self.settings.maximized = maximized;
             self.place_changed_at = Some(self.now());
@@ -2165,10 +3380,10 @@ impl Stillpad {
     }
 
     fn fix_start_place(&mut self, ctx: &egui::Context, now_px: egui::Pos2, px: f32, maximized: bool) {
-        let Some(saved) = self.settings.window.filter(|_| cfg!(windows)) else { return };
+        let Some(saved) = self.w.born.filter(|_| cfg!(windows)) else { return };
         let fitted = fit_on_screen(saved);
         let want = egui::pos2(fitted.x as f32, fitted.y as f32);
-        if self.settings.maximized {
+        if self.w.born_maximized {
             if fitted == saved && maximized {
                 return;
             }
@@ -2201,37 +3416,43 @@ impl Stillpad {
     fn new_tab(&mut self) {
         self.touch();
         let id = self.take_id();
-        self.docs.push(Doc::new(id));
+        let mut doc = Doc::new(id);
+        doc.win = self.w.id;
+        doc.pane = self.pane_here();
+        self.docs.push(doc);
         self.active = self.docs.len() - 1;
-        self.focus_editor = true;
+        self.w.focus_editor = true;
     }
 
     fn open_path(&mut self, path: &Path) {
         if let Some(i) = self.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| same_file(p, path))) {
-            self.active = i;
+            self.go_to(i);
             return;
         }
         let id = self.take_id();
         match Doc::open(path, id) {
-            Ok(doc) => {
+            Ok(mut doc) => {
                 self.touch();
+                doc.win = self.w.id;
+                doc.pane = self.pane_here();
                 if doc.mixed_eol {
                     self.say(mixed_eol_note(&doc));
                 }
-                if self.docs.len() == 1 && self.docs[0].is_blank() {
-                    self.docs[0] = doc;
-                    self.active = 0;
+                let mine = self.pane_tabs(self.pane_here());
+                if mine.len() == 1 && self.docs[mine[0]].is_blank() {
+                    self.docs[mine[0]] = doc;
+                    self.active = mine[0];
                 } else {
                     self.docs.push(doc);
                     self.active = self.docs.len() - 1;
                 }
-                self.focus_editor = true;
+                self.w.focus_editor = true;
             }
             Err(e) => self.say(format!("Couldn't open {}\n\n{e}", path.display())),
         }
     }
 
-    fn run_file_action(&mut self, action: FileAction, frame: &eframe::Frame) {
+    fn run_file_action(&mut self, action: FileAction, frame: Option<&eframe::Frame>) {
         self.flush_session();
         if cfg!(test) {
             self.pending = Some(action);
@@ -2239,8 +3460,7 @@ impl Stillpad {
         }
         match action {
             FileAction::Open => {
-                if let Some(paths) = rfd::FileDialog::new()
-                    .set_parent(frame)
+                if let Some(paths) = file_box(frame)
                     .add_filter("Text files", &["txt"])
                     .add_filter("All files", &["*"])
                     .pick_files()
@@ -2253,8 +3473,7 @@ impl Stillpad {
             FileAction::SaveAs { id, close_after } => {
                 let Some(i) = self.index_of(id) else { return };
                 let doc = &self.docs[i];
-                let mut dialog = rfd::FileDialog::new()
-                    .set_parent(frame)
+                let mut dialog = file_box(frame)
                     .add_filter("Text files", &["txt"])
                     .add_filter("All files", &["*"]);
                 dialog = match &doc.path {
@@ -2274,7 +3493,7 @@ impl Stillpad {
                 }
             }
         }
-        self.focus_editor = true;
+        self.w.focus_editor = true;
     }
 
     fn save(&mut self, i: usize, save_as: bool, close_after: bool) -> bool {
@@ -2320,7 +3539,7 @@ impl Stillpad {
                     if let Some(k) = self.index_of(id) {
                         self.remove_tab(k);
                     }
-                } else if let Some(k) = self.index_of(id) {
+                } else if let Some(k) = self.index_of(id).filter(|k| !auto && self.docs[*k].win == self.w.id) {
                     self.active = k;
                 }
                 self.save_session_now();
@@ -2404,15 +3623,27 @@ impl Stillpad {
     }
 
     fn remove_tab(&mut self, i: usize) {
+        let (id, win, back) = (self.docs[i].id, self.docs[i].win, self.w.id);
+        if win != back && self.enter(win) {
+            if let Some(i) = self.index_of(id) {
+                self.remove_tab(i);
+            }
+            self.enter(back);
+            return;
+        }
         if self.docs.len() == 1 && !self.settings.close_with_last_tab {
             let old = self.docs[i].id;
             self.edited_at.remove(&old);
             self.auto_paused.remove(&old);
             let id = self.take_id();
+            let pane = self.docs[i].pane;
             self.docs[i] = Doc::new(id);
+            self.docs[i].win = win;
+            self.docs[i].pane = pane;
             self.active = i;
+            self.sync_panes();
             self.touch();
-            self.focus_editor = true;
+            self.w.focus_editor = true;
             return;
         }
         if self.docs.len() == 1 {
@@ -2441,91 +3672,96 @@ impl Stillpad {
         self.touch();
         self.edited_at.remove(&self.docs[i].id);
         self.auto_paused.remove(&self.docs[i].id);
+        let next = self.leave(i);
         self.docs.remove(i);
-        if self.active > i || self.active >= self.docs.len() {
-            self.active = self.active.saturating_sub(1);
+        match next.and_then(|n| self.index_of(n)) {
+            Some(n) => {
+                self.active = n;
+                self.sync_panes();
+            }
+            None => self.drop_window(),
         }
-        self.focus_editor = true;
+        self.w.focus_editor = true;
     }
 
-    fn open_find(&mut self, _ctx: &egui::Context) {
+    fn open_find(&mut self) {
         let doc = &self.docs[self.active];
         let (start, end) = doc.view.range();
-        self.find_anchor = start;
+        self.w.find_anchor = start;
         if end > start && end - start <= 1000 {
             let picked = &doc.text[start..end];
             if !picked.contains('\n') {
-                self.find_text = picked.to_owned();
+                self.w.find_text = picked.to_owned();
             }
         }
-        self.find_last = (u64::MAX, String::new());
-        self.goto_open = false;
-        self.find_open = true;
-        self.find_focus = true;
-        self.find_select_all = true;
+        self.w.find_last = (u64::MAX, String::new());
+        self.w.goto_open = false;
+        self.w.find_open = true;
+        self.w.find_focus = true;
+        self.w.find_select_all = true;
     }
 
     fn close_find(&mut self) {
-        if let Some(&(start, end)) = self.find_index.and_then(|i| self.find_matches.get(i)) {
-            self.editor_select = Some((self.docs[self.active].id, start, end));
+        if let Some(&(start, end)) = self.w.find_index.and_then(|i| self.w.find_matches.get(i)) {
+            self.w.editor_select = Some((self.docs[self.active].id, start, end));
         }
-        self.find_open = false;
-        self.focus_editor = true;
+        self.w.find_open = false;
+        self.w.focus_editor = true;
     }
 
     fn refresh_find(&mut self) {
         let doc = &self.docs[self.active];
         let case = self.settings.match_case;
-        let cache = (doc.id, self.find_text.clone(), case, doc.text.len(), doc.text.version());
-        if self.find_cache != cache {
-            self.find_matches = find_matches(&doc.text, &self.find_text, case);
-            self.find_cache = cache;
+        let cache = (doc.id, self.w.find_text.clone(), case, doc.text.len(), doc.text.version());
+        if self.w.find_cache != cache {
+            self.w.find_matches = find_matches(&doc.text, &self.w.find_text, case);
+            self.w.find_cache = cache;
         }
-        let key = (doc.id, self.find_text.clone());
-        if self.find_last != key {
-            if self.find_last.0 != doc.id && self.find_last.0 != u64::MAX {
-                self.find_anchor = 0;
+        let key = (doc.id, self.w.find_text.clone());
+        if self.w.find_last != key {
+            if self.w.find_last.0 != doc.id && self.w.find_last.0 != u64::MAX {
+                self.w.find_anchor = 0;
             }
-            self.find_last = key;
-            self.find_index = if self.find_matches.is_empty() {
+            self.w.find_last = key;
+            self.w.find_index = if self.w.find_matches.is_empty() {
                 None
             } else {
-                Some(self.find_matches.iter().position(|m| m.0 >= self.find_anchor).unwrap_or(0))
+                Some(self.w.find_matches.iter().position(|m| m.0 >= self.w.find_anchor).unwrap_or(0))
             };
-            self.find_select = self.find_index.is_some();
-        } else if let Some(i) = self.find_index {
-            if i >= self.find_matches.len() {
-                self.find_index = if self.find_matches.is_empty() { None } else { Some(0) };
+            self.w.find_select = self.w.find_index.is_some();
+        } else if let Some(i) = self.w.find_index {
+            if i >= self.w.find_matches.len() {
+                self.w.find_index = if self.w.find_matches.is_empty() { None } else { Some(0) };
             }
-        } else if !self.find_matches.is_empty() {
-            self.find_index = Some(0);
+        } else if !self.w.find_matches.is_empty() {
+            self.w.find_index = Some(0);
         }
     }
 
-    fn find_step(&mut self, ctx: &egui::Context, step: i64) {
-        if self.find_text.is_empty() {
-            self.open_find(ctx);
+    fn find_step(&mut self, step: i64) {
+        if self.w.find_text.is_empty() {
+            self.open_find();
             return;
         }
-        if !self.find_open {
-            self.find_open = true;
+        if !self.w.find_open {
+            self.w.find_open = true;
         }
         self.refresh_find();
-        let n = self.find_matches.len() as i64;
+        let n = self.w.find_matches.len() as i64;
         if n == 0 {
             return;
         }
-        let i = match self.find_index {
+        let i = match self.w.find_index {
             Some(i) => (i as i64 + step).rem_euclid(n) as usize,
             None => 0,
         };
-        self.find_index = Some(i);
-        self.find_anchor = self.find_matches[i].0;
-        self.find_select = true;
+        self.w.find_index = Some(i);
+        self.w.find_anchor = self.w.find_matches[i].0;
+        self.w.find_select = true;
     }
 
     fn find_bar(&mut self, ctx: &egui::Context) {
-        if !self.find_open {
+        if !self.w.find_open {
             return;
         }
         self.refresh_find();
@@ -2534,17 +3770,11 @@ impl Stillpad {
         }
         let p = palette(ctx.theme());
         let field_id = egui::Id::unique("find-field");
-        if self.find_select_all && ctx.memory(|m| m.has_focus(field_id)) {
-            self.find_select_all = false;
-            let mut state = egui::TextEdit::load_state(ctx, field_id).unwrap_or_default();
-            let len = self.find_text.chars().count();
-            state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(len),
-            )));
-            state.store(ctx, field_id);
+        if self.w.find_select_all && ctx.memory(|m| m.has_focus(field_id)) {
+            self.w.find_select_all = false;
+            select_all_in(ctx, field_id, &self.w.find_text);
         }
-        let count = match (self.find_index, self.find_matches.len(), self.find_text.is_empty()) {
+        let count = match (self.w.find_index, self.w.find_matches.len(), self.w.find_text.is_empty()) {
             (_, _, true) => String::new(),
             (_, 0, false) => "No results".to_owned(),
             (Some(i), n, false) if n >= FIND_LIMIT => format!("{} of {}+", i + 1, n),
@@ -2555,11 +3785,12 @@ impl Stillpad {
         let mut close = false;
         let mut case_clicked = false;
         let case_on = self.settings.match_case;
-        let focus = std::mem::take(&mut self.find_focus);
+        let focus = std::mem::take(&mut self.w.find_focus);
         let bottom = self.float_bottom();
-        let text = &mut self.find_text;
+        let shift = self.w.float_shift;
+        let text = &mut self.w.find_text;
         let field_focused = ctx.memory(|m| m.has_focus(field_id));
-        float_box(ctx, "find-bar", bottom, &p, |ui| {
+        float_box(ctx, "find-bar", bottom, shift, &p, |ui| {
             let resp = ui.add(box_field(ui, text, field_id, 200.0, &p, field_focused).hint_text("Find"));
             if focus {
                 resp.request_focus();
@@ -2603,14 +3834,14 @@ impl Stillpad {
         });
         if case_clicked {
             self.settings.match_case = !self.settings.match_case;
-            self.find_last = (u64::MAX, String::new());
-            self.find_focus = true;
+            self.w.find_last = (u64::MAX, String::new());
+            self.w.find_focus = true;
             if let Err(e) = self.settings.save() {
                 self.say(format!("Couldn't save the settings.\n\n{e}"));
             }
         }
         if step != 0 {
-            self.find_step(ctx, step);
+            self.find_step(step);
         }
         if close {
             self.close_find();
@@ -2625,63 +3856,58 @@ impl Stillpad {
         self.docs[self.active].text.line_count()
     }
 
-    fn cursor_of(&self, _ctx: &egui::Context) -> (usize, usize, usize) {
+    fn cursor_of(&self) -> (usize, usize, usize) {
         let view = &self.docs[self.active].view;
         let (a, b) = view.range();
         (view.cursor, a, b)
     }
 
-    fn open_goto(&mut self, ctx: &egui::Context) {
-        let (at, _, _) = self.cursor_of(ctx);
+    fn open_goto(&mut self) {
+        let (at, _, _) = self.cursor_of();
         let line = self.docs[self.active].text.line_of(at) + 1;
-        self.goto_text = line.to_string();
-        self.find_open = false;
-        self.goto_open = true;
-        self.goto_focus = true;
-        self.goto_select_all = true;
+        self.w.goto_text = line.to_string();
+        self.w.find_open = false;
+        self.w.goto_open = true;
+        self.w.goto_focus = true;
+        self.w.goto_select_all = true;
     }
 
     fn close_goto(&mut self) {
-        self.goto_open = false;
-        self.focus_editor = true;
+        self.w.goto_open = false;
+        self.w.focus_editor = true;
     }
 
     fn go_to_line(&mut self) {
-        let Ok(wanted) = self.goto_text.trim().parse::<usize>() else {
+        let Ok(wanted) = self.w.goto_text.trim().parse::<usize>() else {
             return;
         };
         let line = wanted.clamp(1, self.line_count());
         let doc = &self.docs[self.active];
         let at = doc.text.line_start(line - 1);
-        self.editor_select = Some((doc.id, at, at));
-        self.reveal = Some((doc.id, at));
+        self.w.editor_select = Some((doc.id, at, at));
+        self.w.reveal = Some((doc.id, at));
         self.close_goto();
     }
 
     fn goto_bar(&mut self, ctx: &egui::Context) {
-        if !self.goto_open || self.has_dialog() {
+        if !self.w.goto_open || self.has_dialog() {
             return;
         }
         let p = palette(ctx.theme());
         let field_id = egui::Id::unique("goto-field");
-        if self.goto_select_all && ctx.memory(|m| m.has_focus(field_id)) {
-            self.goto_select_all = false;
-            let mut state = egui::TextEdit::load_state(ctx, field_id).unwrap_or_default();
-            let len = self.goto_text.chars().count();
-            state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(len),
-            )));
-            state.store(ctx, field_id);
+        if self.w.goto_select_all && ctx.memory(|m| m.has_focus(field_id)) {
+            self.w.goto_select_all = false;
+            select_all_in(ctx, field_id, &self.w.goto_text);
         }
         let of = format!("of {}", group_digits(self.line_count()));
-        let focus = std::mem::take(&mut self.goto_focus);
+        let focus = std::mem::take(&mut self.w.goto_focus);
         let mut go = false;
         let mut close = false;
         let bottom = self.float_bottom();
-        let text = &mut self.goto_text;
+        let shift = self.w.float_shift;
+        let text = &mut self.w.goto_text;
         let field_focused = ctx.memory(|m| m.has_focus(field_id));
-        float_box(ctx, "goto-bar", bottom, &p, |ui| {
+        float_box(ctx, "goto-bar", bottom, shift, &p, |ui| {
             box_label(ui, "Line", 0.0, &p);
             let resp = ui.add(box_field(ui, text, field_id, 80.0, &p, field_focused));
             if resp.changed() {
@@ -2728,18 +3954,18 @@ impl Stillpad {
         let p = palette(ui.ctx().theme());
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, p.bar);
-        let (at, start, end) = self.cursor_of(ui.ctx());
+        let (at, start, end) = self.cursor_of();
         let doc = &self.docs[self.active];
         let version = doc.text.version();
         let place_key = (version, at, start, end);
-        if self.place_key != place_key {
+        if self.w.place_key != place_key {
             let line = doc.text.line_of(at);
             let col = count_chars(&doc.text[doc.text.line_start(line)..at]) + 1;
             let selected = if end > start { count_chars(&doc.text[start..end]) } else { 0 };
-            self.place = (line + 1, col, selected);
-            self.place_key = place_key;
+            self.w.place = (line + 1, col, selected);
+            self.w.place_key = place_key;
         }
-        let (line, col, selected) = self.place;
+        let (line, col, selected) = self.w.place;
         let (words, chars) = (doc.text.words, doc.text.chars);
         let font = FontId::proportional(12.0);
         let mut place = format!("Ln {}, Col {}", group_digits(line), group_digits(col));
@@ -2788,7 +4014,16 @@ impl Stillpad {
             }
         }
         if place_resp.clicked() {
-            self.open_goto(ui.ctx());
+            self.open_goto();
+        }
+    }
+
+    fn step_tab(&mut self, forward: bool) {
+        let mine = self.pane_tabs(self.pane_here());
+        let k = mine.iter().position(|i| *i == self.active).unwrap_or(0);
+        let next = if forward { k + 1 } else { k + mine.len().max(1) - 1 } % mine.len().max(1);
+        if let Some(i) = mine.get(next) {
+            self.active = *i;
         }
     }
 
@@ -2806,13 +4041,12 @@ impl Stillpad {
             self.save(self.active, true, false);
         }
         if pressed(KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)) {
-            let n = self.docs.len();
-            self.active = (self.active + n - 1) % n;
-            self.focus_editor = true;
+            self.step_tab(false);
+            self.w.focus_editor = true;
         }
         if pressed(KeyboardShortcut::new(Modifiers::CTRL, Key::Tab)) {
-            self.active = (self.active + 1) % self.docs.len();
-            self.focus_editor = true;
+            self.step_tab(true);
+            self.w.focus_editor = true;
         }
         if cfg!(target_os = "macos") {
             for m in [Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT] {
@@ -2826,33 +4060,33 @@ impl Stillpad {
             self.new_tab();
         }
         if pressed(ctrl(Key::F)) {
-            self.open_find(ctx);
+            self.open_find();
         }
         if pressed(KeyboardShortcut::new(Modifiers::SHIFT, Key::F3)) {
-            self.find_step(ctx, -1);
+            self.find_step(-1);
         } else if pressed(KeyboardShortcut::new(Modifiers::NONE, Key::F3)) {
-            self.find_step(ctx, 1);
+            self.find_step(1);
         }
         if pressed(ctrl(Key::G)) {
-            self.open_goto(ctx);
+            self.open_goto();
         }
         if !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Escape)) {
-            if self.goto_open {
+            if self.w.goto_open {
                 self.close_goto();
-            } else if self.find_open {
+            } else if self.w.find_open {
                 self.close_find();
             }
         }
         let zoom = ctx.input(|i| i.zoom_delta());
         if zoom == 1.0 {
-            self.zoom_acc = 0.0;
+            self.w.zoom_acc = 0.0;
         } else {
-            self.zoom_acc += zoom.ln();
-            if self.zoom_acc >= ZOOM_STEP * 0.75 {
-                self.zoom_acc -= ZOOM_STEP;
+            self.w.zoom_acc += zoom.ln();
+            if self.w.zoom_acc >= ZOOM_STEP * 0.75 {
+                self.w.zoom_acc -= ZOOM_STEP;
                 self.set_font_size(self.settings.font_size + 1);
-            } else if self.zoom_acc <= -ZOOM_STEP * 0.75 {
-                self.zoom_acc += ZOOM_STEP;
+            } else if self.w.zoom_acc <= -ZOOM_STEP * 0.75 {
+                self.w.zoom_acc += ZOOM_STEP;
                 self.set_font_size(self.settings.font_size.saturating_sub(1));
             }
         }
@@ -2875,6 +4109,22 @@ impl Stillpad {
         }
     }
 
+    fn move_window(&mut self, ui: &egui::Ui, rect: egui::Rect, id: impl std::hash::Hash + std::fmt::Debug) {
+        let ctx = ui.ctx();
+        let drag = ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag());
+        let now = ctx.input(|i| i.time);
+        let twice = drag.double_clicked() && now - self.w.bar_clicked_at < BAR_DOUBLE_CLICK;
+        if drag.clicked() {
+            self.w.bar_clicked_at = if twice { f64::NEG_INFINITY } else { now };
+        }
+        if twice {
+            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        } else if drag.drag_started() && !self.w.on_edge {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
+
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let p = palette(ui.ctx().theme());
         let rect = ui.max_rect();
@@ -2882,24 +4132,12 @@ impl Stillpad {
         let ctx = ui.ctx().clone();
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
-        let drag = ui.interact(rect, ui.scope_id().with("drag"), Sense::click_and_drag());
-        let bar_time = ctx.input(|i| i.time);
-        let twice_on_bar = drag.double_clicked() && bar_time - self.bar_clicked_at < BAR_DOUBLE_CLICK;
-        if drag.clicked() {
-            self.bar_clicked_at = if twice_on_bar { f64::NEG_INFINITY } else { bar_time };
-        }
-        if twice_on_bar {
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-        } else if drag.drag_started() && !self.on_edge {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
+        self.move_window(ui, rect, "drag");
 
         let icon_gap = 4.0;
         let edge = window_edge(&ctx);
         let icon_w = ICON_SLOT + edge;
         let buttons_w = WINDOW_BUTTON_WIDTH * 3.0;
-        let drag_gap = 48.0;
-        let plus_w = 36.0;
 
         let icon_rect = egui::Rect::from_center_size(
             egui::pos2(rect.left() + edge + ICON_SLOT / 2.0, rect.top() + TAB_BAR_HEIGHT / 2.0),
@@ -2907,17 +4145,20 @@ impl Stillpad {
         );
         let ppp = ctx.pixels_per_point();
         let icon_px = ((26.0 * ppp).round() as usize).max(1);
-        if self.icon.as_ref().is_none_or(|(px, _)| *px != icon_px) {
+        if self.w.icon.as_ref().is_none_or(|(px, _)| *px != icon_px) {
             let icon = app_icon();
             let image = shrink_icon(&icon.rgba, icon.width as usize, icon.height as usize, icon_px);
-            self.icon = Some((icon_px, ctx.load_texture("app-icon", image, egui::TextureOptions::NEAREST)));
+            self.w.icon = Some((icon_px, ctx.load_texture("app-icon", image, egui::TextureOptions::NEAREST)));
         }
-        let tex = &self.icon.as_ref().expect("icon texture").1;
-        let icon_resp = ui.interact(icon_rect, ui.scope_id().with("icon"), Sense::click())
+        let tex = &self.w.icon.as_ref().expect("icon texture").1;
+        let icon_resp = ui.interact(icon_rect, ui.scope_id().with("icon"), Sense::click_and_drag())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let icon_size = icon_px as f32 / ppp;
         let icon_min = ((icon_rect.center() - Vec2::splat(icon_size / 2.0)) * ppp).round() / ppp;
         let icon_draw = egui::Rect::from_min_size(icon_min, Vec2::splat(icon_size));
+        if icon_resp.drag_started() && !self.w.on_edge {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
         if icon_resp.hovered() {
             ui.painter().rect_filled(icon_rect, 6.0, p.button_hover);
         }
@@ -2934,8 +4175,8 @@ impl Stillpad {
         let downloading = self.downloading;
         let mut install = None;
         let settings = &mut self.settings;
-        let theme_open = &mut self.theme_open;
-        let scheme_open = &mut self.scheme_open;
+        let theme_open = &mut self.w.theme_open;
+        let scheme_open = &mut self.w.scheme_open;
         let mut changed = false;
         let mut theme_changed = false;
         let mut tab_changed = false;
@@ -2983,15 +4224,16 @@ impl Stillpad {
                         }
                     }
                     ui.separator();
-                    changed |= ui.checkbox(&mut settings.line_numbers, "Line numbers").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                    changed |= ui.checkbox(&mut settings.line_wrap, "Line wrap").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                    changed |= ui.checkbox(&mut settings.show_whitespace, "Show whitespace").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                    changed |= ui.checkbox(&mut settings.status_bar, "Status bar").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                    changed |= ui.checkbox(&mut settings.auto_save, "Auto save").on_hover_cursor(egui::CursorIcon::PointingHand).changed();
-                    changed |= ui
-                        .checkbox(&mut settings.close_with_last_tab, "Last tab closes Stillpad")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .changed();
+                    for (on, label) in [
+                        (&mut settings.line_numbers, "Line numbers"),
+                        (&mut settings.line_wrap, "Line wrap"),
+                        (&mut settings.show_whitespace, "Show whitespace"),
+                        (&mut settings.status_bar, "Status bar"),
+                        (&mut settings.auto_save, "Auto save"),
+                        (&mut settings.close_with_last_tab, "Last tab closes Stillpad"),
+                    ] {
+                        changed |= ui.checkbox(on, label).on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                    }
                     ui.separator();
                     let schemes: Vec<(Scheme, &str)> = SCHEMES.iter().map(|(s, _, n)| (*s, *n)).collect();
                     if dropdown(ui, "Theme", scheme_open, &mut settings.scheme, &schemes, None) {
@@ -3043,7 +4285,7 @@ impl Stillpad {
             self.start_update(&tag, &ctx);
         }
         if file_action.is_some() {
-            self.focus_editor = true;
+            self.w.focus_editor = true;
         }
         match file_action {
             Some(MenuFile::New) => self.new_tab(),
@@ -3055,12 +4297,12 @@ impl Stillpad {
                 self.save(self.active, true, false);
             }
             Some(MenuFile::Find) => {
-                self.open_find(&ctx);
-                self.focus_editor = false;
+                self.open_find();
+                self.w.focus_editor = false;
             }
             Some(MenuFile::GoTo) => {
-                self.open_goto(&ctx);
-                self.focus_editor = false;
+                self.open_goto();
+                self.w.focus_editor = false;
             }
             None => {}
         }
@@ -3076,22 +4318,50 @@ impl Stillpad {
             if let Err(e) = self.settings.save() {
                 self.say(format!("Couldn't save the settings.\n\n{e}"));
             }
-            self.focus_editor = true;
+            self.w.focus_editor = true;
         }
 
         self.window_buttons(ui, rect, maximized, &p);
 
-        let tabs_rect = egui::Rect::from_min_max(
+        self.w.bar = egui::Rect::from_min_max(
             egui::pos2(rect.left() + icon_w, rect.top()),
-            egui::pos2((rect.right() - buttons_w - drag_gap).max(rect.left() + icon_w + plus_w), rect.bottom()),
+            egui::pos2((rect.right() - buttons_w).max(rect.left() + icon_w + PLUS_WIDTH), rect.bottom()),
         );
+        self.sync_panes();
+        let mut area = ctx.content_rect();
+        area.min.y = rect.bottom();
+        if self.settings.status_bar {
+            area.max.y = (area.max.y - STATUS_HEIGHT).max(area.min.y);
+        }
+        self.lay_panes(area, self.w.bar);
+        let me = self.w.id;
+        let tops: Vec<u64> = self.w.panes.iter().filter(|p| p.in_bar).map(|p| p.id).collect();
+        for id in tops {
+            if self.w.id == me && self.w.panes.iter().any(|p| p.id == id && p.in_bar) {
+                self.tab_strip(ui, id);
+            }
+        }
+    }
+
+    fn tab_strip(&mut self, ui: &mut egui::Ui, id: u64) {
+        let ctx = ui.ctx().clone();
+        let p = palette(ctx.theme());
+        let plus_w = PLUS_WIDTH;
+        let Some(at) = self.w.panes.iter().position(|p| p.id == id) else { return };
+        let mut pane = std::mem::replace(&mut self.w.panes[at], Pane::new(id));
+        let tabs_rect = pane.strip;
+        let split = self.w.shown.is_split();
+        let live = self.pane_here() == id;
         let available = (tabs_rect.width() - plus_w).max(0.0);
-        let tab_h = TAB_BAR_HEIGHT - 8.0;
+        let tab_h = TAB_BAR_HEIGHT - TAB_TOP;
 
         let mut switch_to = None;
         let mut close = None;
         let mut tab_rects = Vec::new();
         let mut dragged = None;
+        let mut add = false;
+        let mine = self.pane_tabs(id);
+        let place = mine.iter().position(|i| self.docs[*i].id == pane.active).unwrap_or(0);
 
         let wheel = if ctx.pointer_hover_pos().is_some_and(|pos| tabs_rect.contains(pos)) {
             ctx.input(|i| i.smooth_scroll_delta)
@@ -3099,204 +4369,259 @@ impl Stillpad {
             Vec2::ZERO
         };
         if wheel == Vec2::ZERO {
-            self.tab_wheel = 0.0;
+            pane.tab_wheel = 0.0;
         } else {
-            self.tab_wheel -= wheel.x + wheel.y;
-            let n = self.docs.len();
-            if self.tab_wheel >= TAB_WHEEL_STEP * 0.75 {
-                self.tab_wheel -= TAB_WHEEL_STEP;
-                if self.active + 1 < n {
-                    switch_to = Some(self.active + 1);
+            pane.tab_wheel -= wheel.x + wheel.y;
+            if pane.tab_wheel >= TAB_WHEEL_STEP * 0.75 {
+                pane.tab_wheel -= TAB_WHEEL_STEP;
+                if let Some(next) = mine.get(place + 1) {
+                    switch_to = Some(*next);
                 }
-            } else if self.tab_wheel <= -TAB_WHEEL_STEP * 0.75 {
-                self.tab_wheel += TAB_WHEEL_STEP;
-                if self.active > 0 {
-                    switch_to = Some(self.active - 1);
+            } else if pane.tab_wheel <= -TAB_WHEEL_STEP * 0.75 {
+                pane.tab_wheel += TAB_WHEEL_STEP;
+                if place > 0 {
+                    switch_to = Some(mine[place - 1]);
                 }
             }
         }
-        let active_id = self.docs[self.active].id;
+        let active_id = pane.active;
 
         let now = ctx.input(|i| i.time);
-        let ids: Vec<u64> = self.docs.iter().map(|d| d.id).collect();
-        if let Some(before) = self.tabs_before.take() {
+        let ids: Vec<u64> = mine.iter().map(|i| self.docs[*i].id).collect();
+        if let Some(before) = pane.tabs_before.take() {
             if animations_wanted() {
                 for (k, (id, name)) in before.iter().enumerate() {
                     if !ids.contains(id) {
                         let after = k.checked_sub(1).map(|j| before[j].0);
-                        self.tab_ghosts.push(TabGhost { id: *id, after, name: name.clone(), start: now });
+                        pane.tab_ghosts.push(TabGhost { id: *id, after, name: name.clone(), start: now });
                     }
                 }
                 for id in &ids {
                     if !before.iter().any(|(b, _)| b == id) {
-                        self.tab_born.insert(*id, now);
+                        pane.tab_born.insert(*id, now);
                     }
                 }
             }
         }
-        self.tab_ghosts.retain(|g| now - g.start < TAB_CLOSE_TIME);
-        self.tab_born.retain(|id, born| now - *born < TAB_OPEN_TIME && ids.contains(id));
-        if !self.tab_ghosts.is_empty() || !self.tab_born.is_empty() {
+        pane.tab_ghosts.retain(|g| now - g.start < TAB_CLOSE_TIME);
+        pane.tab_born.retain(|id, born| now - *born < TAB_OPEN_TIME && ids.contains(id));
+        if !pane.tab_ghosts.is_empty() || !pane.tab_born.is_empty() {
             ctx.request_repaint();
         }
-        let reveal_tab = self.tab_seen != active_id;
-        if !self.tab_born.contains_key(&active_id) {
-            self.tab_seen = active_id;
+        let reveal_tab = pane.tab_seen != active_id;
+        if !pane.tab_born.contains_key(&active_id) {
+            pane.tab_seen = active_id;
         }
-        let slots = tab_slots(&ids, &self.tab_ghosts);
-        let born_at = self.tab_born.clone();
+        let slots = tab_slots(&ids, &pane.tab_ghosts);
+        let born_at = pane.tab_born.clone();
         let grown_of = |id: &u64| born_at.get(id).map_or(1.0, |born| ease_in_out((now - born) / TAB_OPEN_TIME));
         let left_of = |g: &TabGhost| 1.0 - ease_out((now - g.start) / TAB_CLOSE_TIME);
-        let n = (ids.iter().map(grown_of).sum::<f32>() + self.tab_ghosts.iter().map(left_of).sum::<f32>()).max(1.0);
+        let n = (ids.iter().map(grown_of).sum::<f32>() + pane.tab_ghosts.iter().map(left_of).sum::<f32>()).max(1.0);
         let tab_w = (available / n - 2.0).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
 
-        let mut tabs_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs_rect));
-        let ui = &mut tabs_ui;
-        egui::ScrollArea::horizontal()
-            .scroll_source(egui::scroll_area::ScrollSource { scroll_bar: false, drag: egui::scroll_area::DragScroll::Never, mouse_wheel: false })
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for slot in &slots {
-                        let i = match *slot {
-                            TabSlot::Tab(i) => i,
-                            TabSlot::Ghost(g) => {
-                                let ghost = &self.tab_ghosts[g];
-                                let left = left_of(ghost);
-                                let (ghost_rect, _) = ui.allocate_exact_size(Vec2::new(tab_w * left, TAB_BAR_HEIGHT), Sense::hover());
-                                let painter = ui.painter().with_clip_rect(ghost_rect.intersect(ui.clip_rect()));
-                                let body = egui::Rect::from_min_max(egui::pos2(ghost_rect.left(), ghost_rect.bottom() - tab_h), ghost_rect.max);
-                                let font = FontId::proportional(13.0);
-                                let title = fit_text(ui, &ghost.name, &font, tab_w - 50.0);
-                                painter.text(
-                                    egui::pos2(body.left() + 12.0, body.center().y),
-                                    Align2::LEFT_CENTER,
-                                    title,
-                                    font,
-                                    p.text_dim.gamma_multiply(left),
-                                );
-                                continue;
-                            }
-                        };
-                        let doc = &self.docs[i];
-                        let active = i == self.active;
-                        let grown = grown_of(&doc.id);
-                        let (tab_rect, _) = ui.allocate_exact_size(Vec2::new(tab_w * grown, TAB_BAR_HEIGHT), Sense::hover());
-                        let clip = tab_rect.intersect(ui.clip_rect());
-                        let full = egui::Rect::from_min_size(tab_rect.min, Vec2::new(tab_w, TAB_BAR_HEIGHT));
-                        let resp = ui.interact(tab_rect, ui.scope_id().with(("tab", doc.id)), Sense::click_and_drag());
-                        tab_rects.push(tab_rect);
-                        if active && reveal_tab {
-                            ui.scroll_to_rect(tab_rect, None);
-                        }
-                        if resp.dragged() {
-                            dragged = Some(i);
-                        }
-                        let resp = if resp.dragged() {
-                            resp.on_hover_cursor(egui::CursorIcon::Grabbing)
-                        } else {
-                            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                        };
-                        let body = egui::Rect::from_min_max(
-                            egui::pos2(tab_rect.left(), tab_rect.bottom() - tab_h),
-                            tab_rect.max,
-                        )
-                        .translate(Vec2::new(0.0, (1.0 - grown) * TAB_RISE));
-                        let painter = ui.painter().with_clip_rect(clip);
-                        if active {
-                            painter.rect_filled(
-                                body,
-                                CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 },
-                                p.editor,
-                            );
-                        } else if resp.hovered() {
-                            painter.rect_filled(body.shrink2(Vec2::new(0.0, 3.0)), 6.0, p.tab_hover);
-                        }
+        let full = (TAB_MIN_WIDTH + 2.0) * n > available + 0.5;
+        let arrow_w = if full && available >= TAB_ARROW * 2.0 + TAB_MIN_WIDTH / 2.0 { TAB_ARROW } else { 0.0 };
+        let view = if full {
+            egui::Rect::from_min_max(
+                egui::pos2(tabs_rect.left() + arrow_w, tabs_rect.top()),
+                egui::pos2(tabs_rect.left() + (available - arrow_w).max(arrow_w), tabs_rect.bottom()),
+            )
+        } else {
+            tabs_rect
+        };
+        let mut total = 0.0;
+        let mut active_at = 0.0;
+        for slot in &slots {
+            total += 2.0 + match *slot {
+                TabSlot::Tab(k) => {
+                    if ids[k] == active_id {
+                        active_at = total;
+                    }
+                    tab_w * grown_of(&ids[k])
+                }
+                TabSlot::Ghost(g) => tab_w * left_of(&pane.tab_ghosts[g]),
+            };
+        }
+        let most = if full { (total - 2.0 - view.width()).max(0.0) } else { 0.0 };
+        if reveal_tab || pane.tab_view.width() != view.width() {
+            pane.tab_to = pane.tab_to.min(active_at).max(active_at + tab_w - view.width());
+        }
+        let fresh = pane.tab_view == egui::Rect::ZERO;
+        pane.tab_view = view;
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        if full && arrow_w > 0.0 {
+            let ends = [
+                (tabs_rect.with_max_x(view.left()), -1.0, pane.tab_to > 0.5),
+                (egui::Rect::from_min_size(view.right_top(), Vec2::new(arrow_w, view.height())), 1.0, pane.tab_to < most - 0.5),
+            ];
+            let held = ctx.pointer_interact_pos().filter(|_| self.drag.is_some_and(|d| d.win == self.w.id));
+            for (rect, way, more) in ends {
+                let sense = if more { Sense::click() } else { Sense::hover() };
+                let resp = ui.interact(rect, ui.scope_id().with(("slide", id, way > 0.0)), sense);
+                let r = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - tab_h / 2.0), Vec2::new(arrow_w - 4.0, 28.0));
+                if more && resp.hovered() {
+                    ui.painter().rect_filled(r, 5.0, p.button_hover);
+                }
+                draw_side_chevron(ui.painter(), r.center(), 4.5, way, if more { p.text_dim } else { p.text_dim.gamma_multiply(0.35) });
+                if more && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let step = tab_w + 2.0;
+                    let tabs = ((view.width() / step).floor() - 1.0).max(1.0);
+                    let from = pane.tab_to / step;
+                    pane.tab_to = step * if way > 0.0 { (from + 0.01).floor() + tabs } else { (from - 0.01).ceil() - tabs };
+                    self.w.focus_editor = true;
+                } else if more && held.is_some_and(|pos| rect.contains(pos)) {
+                    pane.tab_to += way * TAB_DRAG_SLIDE * dt;
+                    pane.tab_off = pane.tab_to;
+                    ctx.request_repaint();
+                }
+            }
+        }
+        pane.tab_to = pane.tab_to.clamp(0.0, most);
+        if (pane.tab_to - pane.tab_off).abs() < 0.5 || fresh || !animations_wanted() {
+            pane.tab_off = pane.tab_to;
+        } else {
+            pane.tab_off += (pane.tab_to - pane.tab_off) * (1.0 - (-dt * TAB_SLIDE).exp());
+            ctx.request_repaint();
+        }
+        pane.tab_off = pane.tab_off.clamp(0.0, most);
 
-                        let close_rect = egui::Rect::from_center_size(
-                            egui::pos2(full.right() - 18.0, body.center().y),
-                            Vec2::splat(22.0),
-                        );
-                        let close_resp = ui.interact(
-                            close_rect,
-                            ui.scope_id().with(("close", doc.id)),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let close_drawn = close_rect.right() <= tab_rect.right();
-                        let show_close = active || resp.hovered() || close_resp.hovered();
-                        if close_resp.hovered() {
-                            painter.rect_filled(close_rect, 4.0, p.button_hover);
-                        }
-                        let fade = |c: Color32| c.gamma_multiply(grown * grown);
-                        if show_close && !(doc.dirty() && !close_resp.hovered()) {
-                            draw_cross(&painter, close_rect.center(), 4.5, fade(p.text_dim));
-                        } else if doc.dirty() {
-                            painter.circle_filled(close_rect.center(), 3.5, fade(p.text_dim));
-                        }
-
+        let row = view.translate(Vec2::new(-pane.tab_off, 0.0));
+        let mut tabs_ui = ui.new_child(egui::UiBuilder::new().max_rect(row).id_salt(("strip", id)));
+        tabs_ui.set_clip_rect(view.intersect(ui.clip_rect()));
+        tabs_ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for slot in &slots {
+                let i = match *slot {
+                    TabSlot::Tab(k) => mine[k],
+                    TabSlot::Ghost(g) => {
+                        let ghost = &pane.tab_ghosts[g];
+                        let left = left_of(ghost);
+                        let (ghost_rect, _) = ui.allocate_exact_size(Vec2::new(tab_w * left, TAB_BAR_HEIGHT), Sense::hover());
+                        let painter = ui.painter().with_clip_rect(ghost_rect.intersect(ui.clip_rect()));
+                        let body = egui::Rect::from_min_max(egui::pos2(ghost_rect.left(), ghost_rect.bottom() - tab_h), ghost_rect.max);
                         let font = FontId::proportional(13.0);
-                        let max_w = close_rect.left() - body.left() - 14.0;
-                        let title = fit_text(ui, &doc.name(), &font, max_w);
+                        let title = fit_text(ui, &ghost.name, &font, tab_w - 50.0);
                         painter.text(
                             egui::pos2(body.left() + 12.0, body.center().y),
                             Align2::LEFT_CENTER,
                             title,
                             font,
-                            fade(if active { p.text } else { p.text_dim }),
+                            p.text_dim.gamma_multiply(left),
                         );
-
-                        let resp = resp.on_hover_text(
-                            doc.path
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| doc.name()),
-                        );
-                        if (close_resp.clicked() && close_drawn) || resp.middle_clicked() {
-                            close = Some(i);
-                        } else if resp.clicked() || resp.is_pointer_button_down_on() {
-                            switch_to = Some(i);
-                        }
+                        continue;
                     }
-
-                    let (plus_rect, plus_resp) =
-                        ui.allocate_exact_size(Vec2::new(plus_w, TAB_BAR_HEIGHT), Sense::click());
-                    let plus_resp = plus_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let r = egui::Rect::from_center_size(
-                        egui::pos2(plus_rect.center().x, plus_rect.bottom() - tab_h / 2.0),
-                        Vec2::splat(28.0),
+                };
+                let doc = &self.docs[i];
+                let active = doc.id == active_id;
+                let grown = grown_of(&doc.id);
+                let (tab_rect, _) = ui.allocate_exact_size(Vec2::new(tab_w * grown, TAB_BAR_HEIGHT), Sense::hover());
+                let clip = tab_rect.intersect(ui.clip_rect());
+                let full = egui::Rect::from_min_size(tab_rect.min, Vec2::new(tab_w, TAB_BAR_HEIGHT));
+                let resp = ui.interact(tab_rect, ui.scope_id().with(("tab", doc.id)), Sense::click_and_drag());
+                tab_rects.push((doc.id, tab_rect));
+                if resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary) {
+                    dragged = Some((doc.id, resp.drag_stopped()));
+                }
+                let resp = if resp.dragged() {
+                    resp.on_hover_cursor(egui::CursorIcon::Grabbing)
+                } else {
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                };
+                let body = egui::Rect::from_min_max(
+                    egui::pos2(tab_rect.left(), tab_rect.bottom() - tab_h),
+                    tab_rect.max,
+                )
+                .translate(Vec2::new(0.0, (1.0 - grown) * TAB_RISE));
+                let painter = ui.painter().with_clip_rect(clip);
+                if active {
+                    painter.rect_filled(
+                        body,
+                        CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 },
+                        p.editor,
                     );
-                    if plus_resp.hovered() {
-                        ui.painter().rect_filled(r, 5.0, p.button_hover);
-                    }
-                    draw_plus(ui.painter(), r.center(), 6.0, p.text_dim);
-                    if plus_resp.on_hover_text(if cfg!(target_os = "macos") { "New tab (Cmd+N)" } else { "New tab (Ctrl+N)" }).clicked() {
-                        self.new_tab();
-                    }
-                });
-            });
+                } else if resp.hovered() {
+                    painter.rect_filled(body.shrink2(Vec2::new(0.0, 3.0)), 6.0, p.tab_hover);
+                }
 
-        self.tabs_before = Some(self.docs.iter().map(|d| (d.id, d.name())).collect());
+                let close_rect = egui::Rect::from_center_size(
+                    egui::pos2(full.right() - 18.0, body.center().y),
+                    Vec2::splat(22.0),
+                );
+                let close_resp = ui.interact(
+                    close_rect,
+                    ui.scope_id().with(("close", doc.id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let close_drawn = close_rect.right() <= tab_rect.right();
+                let show_close = active || resp.hovered() || close_resp.hovered();
+                if close_resp.hovered() {
+                    painter.rect_filled(close_rect, 4.0, p.button_hover);
+                }
+                let fade = |c: Color32| c.gamma_multiply(grown * grown);
+                if show_close && !(doc.dirty() && !close_resp.hovered()) {
+                    draw_cross(&painter, close_rect.center(), 4.5, fade(p.text_dim));
+                } else if doc.dirty() {
+                    painter.circle_filled(close_rect.center(), 3.5, fade(p.text_dim));
+                }
+
+                let font = FontId::proportional(13.0);
+                let max_w = close_rect.left() - body.left() - 14.0;
+                let title = fit_text(ui, &doc.name(), &font, max_w);
+                painter.text(
+                    egui::pos2(body.left() + 12.0, body.center().y),
+                    Align2::LEFT_CENTER,
+                    title,
+                    font,
+                    fade(if active && (live || !split) { p.text } else { p.text_dim }),
+                );
+
+                let resp = resp.on_hover_text(
+                    doc.path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| doc.name()),
+                );
+                if (close_resp.clicked() && close_drawn) || resp.middle_clicked() {
+                    close = Some(i);
+                } else if resp.clicked() || (resp.is_pointer_button_down_on() && !resp.dragged() && !self.w.drag_off) {
+                    switch_to = Some(i);
+                }
+            }
+        });
+
+        let plus_x = if full { tabs_rect.right() - plus_w } else { tabs_rect.left() + total };
+        let plus_rect = egui::Rect::from_min_size(egui::pos2(plus_x, tabs_rect.top()), Vec2::new(plus_w, TAB_BAR_HEIGHT));
+        let plus_resp = ui.interact(plus_rect, ui.scope_id().with(("plus", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let r = egui::Rect::from_center_size(egui::pos2(plus_rect.center().x, plus_rect.bottom() - tab_h / 2.0), Vec2::splat(28.0));
+        if plus_resp.hovered() {
+            ui.painter().rect_filled(r, 5.0, p.button_hover);
+        }
+        draw_plus(ui.painter(), r.center(), 6.0, p.text_dim);
+        if plus_resp.on_hover_text(if cfg!(target_os = "macos") { "New tab (Cmd+N)" } else { "New tab (Ctrl+N)" }).clicked() {
+            add = true;
+        }
+
+        pane.tabs_before = Some(mine.iter().map(|i| (self.docs[*i].id, self.docs[*i].name())).collect());
+        pane.tab_rects = tab_rects;
+        self.w.panes[at] = pane;
         let close = close.map(|i| self.docs[i].id);
         if let Some(i) = switch_to {
             if self.active != i {
                 self.active = i;
-                self.focus_editor = true;
+                self.w.focus_editor = true;
+                self.sync_panes();
             }
         }
-        if let (Some(from), Some(pointer)) = (dragged, ctx.pointer_interact_pos()) {
-            let to = tab_rects
-                .iter()
-                .position(|r| pointer.x < r.right())
-                .unwrap_or(tab_rects.len().saturating_sub(1));
-            if to != from && to < self.docs.len() {
-                let active_id = self.docs[self.active].id;
-                let doc = self.docs.remove(from);
-                self.docs.insert(to, doc);
-                self.active = self.index_of(active_id).unwrap_or(to);
-                self.session_changed = true;
+        if dragged.is_some() {
+            self.w.dragging = dragged;
+        }
+        if add {
+            if let Some(i) = self.index_of(active_id) {
+                self.active = i;
             }
+            self.new_tab();
+            self.sync_panes();
         }
         if let Some(i) = close.and_then(|id| self.index_of(id)) {
             self.request_close_tab(i);
@@ -3359,7 +4684,10 @@ impl Stillpad {
 
     fn resize_edges(&mut self, ctx: &egui::Context) {
         use egui::{CursorIcon as C, ResizeDirection as D};
-        self.on_edge = false;
+        self.w.on_edge = false;
+        if self.drag.is_some() {
+            return;
+        }
         if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             return;
         }
@@ -3379,14 +4707,14 @@ impl Stillpad {
             (.., true) => (D::South, C::ResizeSouth),
             _ => return,
         };
-        self.on_edge = true;
+        self.w.on_edge = true;
         ctx.set_cursor_icon(dir.1);
         if ctx.input(|i| i.pointer.primary_pressed()) {
             ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir.0));
         }
     }
 
-    fn editor(&mut self, ui: &mut egui::Ui) {
+    fn editor(&mut self, ui: &mut egui::Ui, active: usize, live: bool) -> bool {
         let ctx = ui.ctx().clone();
         let p = palette(ctx.theme());
         let line_numbers = self.settings.line_numbers;
@@ -3394,8 +4722,8 @@ impl Stillpad {
         let show_whitespace = self.settings.show_whitespace;
         let tab_size = self.settings.tab_size as usize;
         let dialog = self.has_dialog();
-        let find_open = self.find_open;
-        let find_current = self.find_index.and_then(|i| self.find_matches.get(i).copied());
+        let find_open = self.w.find_open && live;
+        let find_current = self.w.find_index.and_then(|i| self.w.find_matches.get(i).copied());
         let now = ctx.input(|i| i.time);
         let font = FontId::monospace(self.settings.font_size as f32);
         let zero = ui.painter().layout_no_wrap("0".into(), font.clone(), p.text).size();
@@ -3403,33 +4731,34 @@ impl Stillpad {
         let gutter_w = if line_numbers { ICON_SLOT + window_edge(&ctx) } else { 0.0 };
         let gutter = egui::Rect::from_min_max(area.min, egui::pos2(area.left() + gutter_w, area.bottom()));
         let text_rect = egui::Rect::from_min_max(egui::pos2(gutter.right(), area.top()), area.max);
+        let round = self.w.panes.iter().find(|p| p.id == self.docs[active].pane).map_or(CornerRadius::same(TEXT_ROUND), |p| p.corners(text_rect));
+        ui.painter().rect_filled(text_rect, round, p.editor);
         let pad_left = if line_numbers { 12.0 } else { 16.0 };
         let view_h = text_rect.height().max(zero.y);
         let view_w = (text_rect.width() - pad_left - RIGHT_PAD).max(zero.x * 4.0);
         let lay = Lay { font: font.clone(), color: p.text, line_h: zero.y + 2.0, char_w: zero.x, wrap: if line_wrap { view_w } else { f32::INFINITY } };
-        let active = self.active;
         let doc_id = self.docs[active].id;
         let id = egui::Id::unique(("editor", doc_id));
 
-        let jump = if find_open && std::mem::take(&mut self.find_select) { find_current } else { None };
-        let select = match (jump, self.editor_select.take()) {
+        let jump = if find_open && std::mem::take(&mut self.w.find_select) { find_current } else { None };
+        let select = match (jump, self.w.editor_select.take_if(|(d, _, _)| *d == doc_id || live)) {
             (Some((a, b)), _) => Some((a, b, Reveal::Center)),
             (None, Some((d, a, b))) if d == doc_id => Some((a, b, Reveal::Near)),
             _ => None,
         };
-        let centre = matches!(self.reveal.take(), Some((d, _)) if d == doc_id);
-        let want_focus = self.focus_editor && !dialog;
+        let centre = matches!(self.w.reveal.take_if(|(d, _)| *d == doc_id || live), Some((d, _)) if d == doc_id);
+        let want_focus = self.w.focus_editor && !dialog && live;
         if want_focus {
-            self.focus_editor = false;
+            self.w.focus_editor = false;
         }
         let widest = if line_wrap {
             0
         } else {
             let version = self.docs[active].text.version();
-            if self.widest.0 != version {
-                self.widest = (version, self.docs[active].text.longest_line());
+            if self.docs[active].view.widest.0 != version {
+                self.docs[active].view.widest = (version, self.docs[active].text.longest_line());
             }
-            self.widest.1
+            self.docs[active].view.widest.1
         };
         let doc = &mut self.docs[active];
         doc.clamp_view();
@@ -3451,6 +4780,7 @@ impl Stillpad {
         let version = doc.text.version();
         let origin_x = text_rect.left() + pad_left;
 
+        let pressed = !dialog && resp.hovered() && ctx.input(|i| i.pointer.primary_pressed());
         if !dialog {
             if resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::Text);
@@ -3596,7 +4926,7 @@ impl Stillpad {
         let mark = p.text_dim.gamma_multiply(0.45);
         let (s0, s1) = doc.view.range();
         let tail = lay.char_w * 0.6;
-        let matches: &[(usize, usize)] = if find_open { &self.find_matches } else { &[] };
+        let matches: &[(usize, usize)] = if find_open { &self.w.find_matches } else { &[] };
         let mut cursor_rect = None;
         for (b, g, y) in &shown {
             let origin = egui::pos2(origin_x - doc.view.left, text_rect.top() + y);
@@ -3678,6 +5008,7 @@ impl Stillpad {
         if no_room {
             self.say("There isn't enough free memory for that change, so it wasn't made. Your text is as it was. Close other programs or tabs, then try again.".to_owned());
         }
+        pressed
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -3696,7 +5027,7 @@ impl Stillpad {
                     if ui.add(dialog_button("OK")).clicked() || keys {
                         self.errors.remove(0);
                         self.message_since = None;
-                        self.focus_editor = true;
+                        self.w.focus_editor = true;
                     }
                 });
             });
@@ -3709,29 +5040,15 @@ impl Stillpad {
                 return;
             };
             let name = self.docs[i].name();
-            let mut answer = None;
-            egui::Modal::new(egui::Id::unique("save_changes")).show(ctx, |ui| {
-                ui.set_width(360.0);
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(APP_NAME).size(15.0).strong());
-                ui.add_space(8.0);
-                ui.label(format!("Do you want to save changes to {name}?"));
-                ui.add_space(16.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(dialog_button("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                        answer = Some(CloseAnswer::Cancel);
-                    }
-                    if ui.add(dialog_button("Don't save")).clicked() {
-                        answer = Some(CloseAnswer::Discard);
-                    }
-                    if ui.add(dialog_button("Save")).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                        answer = Some(CloseAnswer::Save);
-                    }
-                });
-            });
+            let answers = [
+                ("Cancel", Some(Key::Escape), CloseAnswer::Cancel),
+                ("Don't save", None, CloseAnswer::Discard),
+                ("Save", Some(Key::Enter), CloseAnswer::Save),
+            ];
+            let answer = ask(ctx, "save_changes", &format!("Do you want to save changes to {name}?"), None, &answers);
             if let Some(answer) = answer {
                 self.asking = None;
-                self.focus_editor = true;
+                self.w.focus_editor = true;
                 match answer {
                     CloseAnswer::Cancel => {}
                     CloseAnswer::Discard => self.remove_tab(i),
@@ -3749,30 +5066,16 @@ impl Stillpad {
                 return;
             };
             let name = self.docs[i].name();
-            let mut answer = None;
-            egui::Modal::new(egui::Id::unique("changed_on_disk")).show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(APP_NAME).size(15.0).strong());
-                ui.add_space(8.0);
-                ui.label(format!(
-                    "{name} was changed by another program since Stillpad opened it. Saving now would replace those changes with yours."
-                ));
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("Not sure? Cancel, then use Save As (Ctrl+Shift+S) to keep both.").weak());
-                ui.add_space(16.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(dialog_button("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                        answer = Some(false);
-                    }
-                    if ui.add(dialog_button("Overwrite")).clicked() {
-                        answer = Some(true);
-                    }
-                });
-            });
+            let answer = ask(
+                ctx,
+                "changed_on_disk",
+                &format!("{name} was changed by another program since Stillpad opened it. Saving now would replace those changes with yours."),
+                Some("Not sure? Cancel, then use Save As (Ctrl+Shift+S) to keep both."),
+                &[("Cancel", Some(Key::Escape), false), ("Overwrite", None, true)],
+            );
             if let Some(overwrite) = answer {
                 self.conflict = None;
-                self.focus_editor = true;
+                self.w.focus_editor = true;
                 let close_after = std::mem::take(&mut self.conflict_close);
                 if overwrite {
                     if let Some(path) = self.docs[i].path.clone() {
@@ -3791,33 +5094,16 @@ impl Stillpad {
                 return;
             };
             let name = self.docs[i].name();
-            let mut answer = None;
-            egui::Modal::new(egui::Id::unique("convert_encoding")).show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(APP_NAME).size(15.0).strong());
-                ui.add_space(8.0);
-                ui.label(format!(
-                    "{name} now has characters its encoding (ANSI) can't hold. Save it as UTF-8 to keep every one of them?"
-                ));
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("If the file isn't really ANSI, some of its letters may already look wrong. Cancel to leave it as it is.")
-                        .weak(),
-                );
-                ui.add_space(16.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(dialog_button("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                        answer = Some(false);
-                    }
-                    if ui.add(dialog_button("Save as UTF-8")).clicked() {
-                        answer = Some(true);
-                    }
-                });
-            });
+            let answer = ask(
+                ctx,
+                "convert_encoding",
+                &format!("{name} now has characters its encoding (ANSI) can't hold. Save it as UTF-8 to keep every one of them?"),
+                Some("If the file isn't really ANSI, some of its letters may already look wrong. Cancel to leave it as it is."),
+                &[("Cancel", Some(Key::Escape), false), ("Save as UTF-8", None, true)],
+            );
             if let Some(convert) = answer {
                 self.convert = None;
-                self.focus_editor = true;
+                self.w.focus_editor = true;
                 if convert {
                     self.write_doc(i, path, SaveHow::AsUtf8, close_after);
                 } else {
@@ -3858,8 +5144,15 @@ impl Stillpad {
                 if let Err(e) = self.settings.save() {
                     self.say(format!("Couldn't save the settings.\n\n{e}"));
                 }
-                self.focus_editor = true;
+                self.w.focus_editor = true;
             }
+        }
+    }
+
+    fn close_all(&self, ctx: &egui::Context) {
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 
@@ -3878,6 +5171,7 @@ impl Stillpad {
             } else {
                 self.allow_close = true;
                 self.clear_recovery();
+                self.close_all(ctx);
                 exit_soon();
             }
             return;
@@ -3886,6 +5180,7 @@ impl Stillpad {
             Ok(()) => {
                 self.session_changed = false;
                 self.allow_close = true;
+                self.close_all(ctx);
                 exit_soon();
             }
             Err(e) => {
@@ -3904,13 +5199,8 @@ enum CloseAnswer {
     Discard,
     Save,
 }
-
-impl eframe::App for Stillpad {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.guarded(|app| app.run_logic(ctx));
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+impl Stillpad {
+    fn leaving(&mut self) {
         if !self.allow_close {
             self.allow_close = true;
             if !self.use_session || self.keep_before_exit().is_err() {
@@ -3923,9 +5213,15 @@ impl eframe::App for Stillpad {
         }
         exit_soon();
     }
+}
+
+impl eframe::App for Stillpad {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.guarded(|app| app.run_logic(ctx));
+    }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.guarded(|app| app.draw(ui, frame));
+        self.guarded(|app| app.draw_root(ui, frame));
     }
 }
 
@@ -3937,7 +5233,10 @@ impl Stillpad {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self))).is_ok() {
             return;
         }
-        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.rescue())).unwrap_or(false);
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.rescue())).unwrap_or_else(|_| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recover(&self.docs)));
+            false
+        });
         if again {
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe).spawn();
@@ -3950,25 +5249,25 @@ impl Stillpad {
         if !self.allow_close || self.quit || !std::mem::take(&mut self.session_changed) {
             return;
         }
-        if !self.use_session || save_session(&self.docs, self.active).is_err() {
+        if !self.use_session || self.save_tabs().is_err() {
             let _ = recover(&self.docs);
         }
     }
 
     fn one_shortcut_at_a_time(&mut self, ctx: &egui::Context) {
         ctx.input_mut(|i| {
-            if !self.held.is_empty() {
-                let mut events = std::mem::take(&mut self.held);
+            if !self.w.held.is_empty() {
+                let mut events = std::mem::take(&mut self.w.held);
                 events.append(&mut i.events);
                 i.events = events;
             }
             if !self.allow_close {
                 if let Some(at) = split_point(&i.events) {
-                    self.held = i.events.split_off(at);
+                    self.w.held = i.events.split_off(at);
                 }
             }
         });
-        if !self.held.is_empty() {
+        if !self.w.held.is_empty() {
             ctx.request_repaint();
         }
     }
@@ -3978,7 +5277,7 @@ impl Stillpad {
             return false;
         }
         self.finish_keeping(true);
-        let kept = self.use_session && save_session(&self.docs, self.active).is_ok();
+        let kept = self.use_session && self.save_tabs().is_ok();
         if !kept {
             let _ = recover(&self.docs);
         }
@@ -4010,6 +5309,9 @@ impl Stillpad {
         let dirty = self.docs.iter().any(|d| d.dirty() && !d.text.is_empty());
         self.docs.clear();
         self.active = 0;
+        self.others.clear();
+        self.w.shown = Split::Pane(0);
+        self.w.focus = 0;
         let mut message = "Stillpad stopped several times in a row, so it opened without your last tabs.".to_owned();
         if dirty {
             message.push_str(&format!(" Nothing is lost: the unsaved text is in this folder:\n\n{}", recovered_dir().display()));
@@ -4024,29 +5326,80 @@ impl Stillpad {
         if self.crashed && self.now() > STEADY_TIME && std::fs::remove_file(stops_path()).is_ok() {
             self.crashed = false;
         }
+        self.enter(0);
         self.take_incoming(ctx);
-        self.track_window(ctx);
+        if !self.root_gone {
+            self.track_window(ctx);
+        }
         self.handle_close(ctx);
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        if focused && !self.was_focused {
-            let reloaded = self.reload_changed();
-            self.after_reload(ctx, reloaded);
+        if !self.root_gone {
+            self.note_focus(ctx);
         }
-        if !focused && self.was_focused {
-            self.flush_session();
-        }
-        self.was_focused = focused;
         self.check_for_updates(ctx);
         self.finish_update(ctx);
         self.watch_files(ctx);
         self.auto_save(ctx);
         self.keep_session(ctx);
+        self.after_frame(ctx);
     }
 
-    fn draw(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn draw_root(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if !self.icons_set {
-            self.icons_set = set_window_icons();
+        let minimized = !self.others.is_empty() && ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !self.root_gone && !minimized && self.enter(0) {
+            self.draw_window(ui, Some(frame));
+        } else {
+            self.close_if_done(&ctx);
+        }
+        if self.root_gone && !std::mem::replace(&mut self.root_hidden, true) {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        self.show_others(&ctx);
+    }
+
+    fn close_if_done(&mut self, ctx: &egui::Context) {
+        self.keep_last_words();
+        if self.quit {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
+            exit_soon();
+        }
+    }
+
+    fn draw_window(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
+        let ctx = ui.ctx().clone();
+        if SLOW_RESIZE.load(std::sync::atomic::Ordering::Relaxed) {
+            let size = ctx.content_rect().size() * ctx.pixels_per_point();
+            let wait = self.w.pace.wait(size, std::time::Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+        }
+        let me = self.w.id;
+        self.draw_parts(ui, frame, me);
+        self.auto_save(&ctx);
+        self.keep_session(&ctx);
+        self.close_if_done(&ctx);
+        self.after_frame(&ctx);
+        if self.w.id == me {
+            self.resize_edges(&ctx);
+        }
+        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            let line = palette(ctx.theme()).outline;
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("outline")))
+                .rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+        }
+    }
+
+    fn draw_parts(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>, me: u64) {
+        let ctx = ui.ctx().clone();
+        if !self.w.icons_set && me == 0 {
+            self.w.icons_set = set_window_icons();
+        } else if !self.w.icons_set {
+            set_all_window_icons();
+            self.w.icons_set = true;
+        }
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            self.w.press = Some(self.docs[self.active].id);
         }
 
         let dropped: Vec<PathBuf> =
@@ -4058,13 +5411,16 @@ impl Stillpad {
         self.one_shortcut_at_a_time(&ctx);
         if !self.has_dialog() {
             self.shortcuts(&ctx);
+            if self.w.id != me {
+                return;
+            }
         }
 
         let doc = &self.docs[self.active];
         let title = format!("{}{} - {APP_NAME}", if doc.dirty() { "*" } else { "" }, doc.name());
-        if title != self.last_title {
+        if title != self.w.last_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
-            self.last_title = title;
+            self.w.last_title = title;
         }
 
         egui::Panel::top("tabs")
@@ -4073,6 +5429,9 @@ impl Stillpad {
             .show_separator_line(false)
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.tab_bar(ui));
+        if self.w.id != me {
+            return;
+        }
 
         self.find_bar(&ctx);
         self.goto_bar(&ctx);
@@ -4087,26 +5446,23 @@ impl Stillpad {
         }
 
         egui::CentralPanel::no_frame()
-            .frame(egui::Frame::NONE.fill(palette(ctx.theme()).editor))
-            .show(ui, |ui| self.editor(ui));
+            .frame(egui::Frame::NONE.fill(palette(ctx.theme()).bar))
+            .show(ui, |ui| self.panes(ui));
 
-        self.dialogs(&ctx);
+        self.handle_drag(&ctx);
+        if self.w.id != me {
+            return;
+        }
+        self.paint_drop(&ctx);
+
+        if self.front == me {
+            self.dialogs(&ctx);
+        }
+        if self.w.id != me {
+            return;
+        }
         if let Some(action) = self.pending.take().filter(|_| !self.allow_close) {
             self.run_file_action(action, frame);
-        }
-        self.auto_save(&ctx);
-        self.keep_session(&ctx);
-        self.keep_last_words();
-        if self.quit {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            exit_soon();
-        }
-        self.resize_edges(&ctx);
-
-        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            let line = palette(ctx.theme()).outline;
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("outline")))
-                .rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, line), egui::StrokeKind::Inside);
         }
     }
 }
@@ -4366,23 +5722,6 @@ impl Text {
     }
 }
 
-#[cfg(test)]
-impl Text {
-    fn push_str(&mut self, more: &str) {
-        let end = self.len();
-        self.splice(end..end, more);
-    }
-
-    fn push(&mut self, c: char) {
-        self.push_str(c.encode_utf8(&mut [0; 4]));
-    }
-
-    fn clear(&mut self) {
-        let end = self.len();
-        self.splice(0..end, "");
-    }
-}
-
 impl std::ops::Deref for Text {
     type Target = str;
     fn deref(&self) -> &str {
@@ -4496,6 +5835,7 @@ struct View {
     ime: Option<(usize, usize, u64)>,
     bar_grab: Option<f32>,
     hbar_grab: Option<f32>,
+    widest: (u64, usize),
 }
 
 impl View {
@@ -4513,6 +5853,7 @@ impl View {
             ime: None,
             bar_grab: None,
             hbar_grab: None,
+            widest: (0, 0),
         }
     }
 
@@ -5383,6 +6724,12 @@ fn draw_chevron(painter: &egui::Painter, c: egui::Pos2, r: f32, up: bool, color:
     painter.line_segment([c + Vec2::new(0.0, -dy), c + Vec2::new(r, dy)], s);
 }
 
+fn draw_side_chevron(painter: &egui::Painter, c: egui::Pos2, r: f32, way: f32, color: Color32) {
+    let tip = c + Vec2::new(way * r * 0.5, 0.0);
+    let back = |y: f32| tip + Vec2::new(-way * r, y * r);
+    painter.line(vec![back(-1.0), tip, back(1.0)], Stroke::new(1.3, color));
+}
+
 fn draw_arrow(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
     let s = Stroke::new(1.3, color);
     painter.line_segment([c + Vec2::new(-r, 0.0), c + Vec2::new(r, 0.0)], s);
@@ -5394,9 +6741,9 @@ fn window_edge(ctx: &egui::Context) -> f32 {
     if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) { 0.0 } else { 1.0 }
 }
 
-fn float_box(ctx: &egui::Context, id: &str, bottom: f32, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
+fn float_box(ctx: &egui::Context, id: &str, bottom: f32, shift: Vec2, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
     egui::Area::new(egui::Id::unique(id))
-        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-FLOAT_GAP, -bottom))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-FLOAT_GAP, -bottom) - shift)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::NONE
@@ -5430,6 +6777,13 @@ fn box_field<'a>(ui: &egui::Ui, text: &'a mut String, id: egui::Id, width: f32, 
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin { left: 9, right: 9, top: above, bottom: below }),
         )
+}
+
+fn select_all_in(ctx: &egui::Context, field: egui::Id, text: &str) {
+    let mut state = egui::TextEdit::load_state(ctx, field).unwrap_or_default();
+    let ends = [0, text.chars().count()].map(egui::text::CCursor::new);
+    state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(ends[0], ends[1])));
+    state.store(ctx, field);
 }
 
 fn box_label(ui: &mut egui::Ui, text: &str, min_width: f32, p: &Palette) {
@@ -5588,7 +6942,7 @@ fn shrink_icon(rgba: &[u8], width: usize, height: usize, size: usize) -> egui::C
 }
 
 fn app_icon() -> egui::IconData {
-    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -6002,20 +7356,48 @@ fn read_fields(mut rest: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 const SESSION_HEADER: &[u8] = b"stillpad-session 2\n";
 const OLD_SESSION_HEADER: &[u8] = b"stillpad-session 1\n";
 
-fn save_session(docs: &[Doc], active: usize) -> std::io::Result<()> {
-    write_session(&session_path(), &session_bytes(docs, active)?)
+struct SavedWin {
+    id: u64,
+    at: Option<Place>,
+    maximized: bool,
+    active: usize,
+    layout: String,
+    panes: Vec<u64>,
 }
 
-fn session_bytes(docs: &[Doc], active: usize) -> std::io::Result<Vec<u8>> {
+impl SavedWin {
+    fn write(&self) -> String {
+        let at = self.at.map_or_else(|| "-".to_owned(), |p| format!("{},{},{},{},{}", p.x, p.y, p.width, p.height, p.scale));
+        format!("{at} {} {} {}", u8::from(self.maximized), self.active, self.layout)
+    }
+
+    fn parse(id: u64, text: &str) -> Self {
+        let mut parts = text.split(' ');
+        let mut next = || parts.next().unwrap_or_default();
+        Self { id, at: Place::parse(next()), maximized: next() == "1", active: next().parse().unwrap_or(0), layout: next().to_owned(), panes: Vec::new() }
+    }
+}
+
+fn session_bytes(docs: &[Doc], active: usize, windows: &[SavedWin]) -> std::io::Result<Vec<u8>> {
     let size: usize = docs.iter().map(|d| 256 + d.path.as_ref().map_or(0, |p| p.as_os_str().len() * 4) + if d.dirty() || d.path.is_none() { d.text.len() } else { 0 }).sum();
     let mut out = Vec::new();
     out.try_reserve_exact(SESSION_HEADER.len() + 64 + size).map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
     out.extend_from_slice(SESSION_HEADER);
     push_field(&mut out, "active", active.to_string().as_bytes());
+    for w in windows {
+        push_field(&mut out, "window", w.write().as_bytes());
+    }
     for doc in docs {
         push_field(&mut out, "tab", b"");
         if let Some(p) = &doc.path {
             push_field(&mut out, "path", &path_to_bytes(p));
+        }
+        if let Some(n) = windows.iter().position(|w| w.id == doc.win).filter(|n| *n > 0) {
+            push_field(&mut out, "win", n.to_string().as_bytes());
+        }
+        let panes = windows.iter().find(|w| w.id == doc.win).map_or(&[][..], |w| &w.panes);
+        if let Some(n) = panes.iter().position(|p| *p == doc.pane).filter(|_| panes.len() > 1) {
+            push_field(&mut out, "pane", n.to_string().as_bytes());
         }
         push_field(&mut out, "crlf", if doc.crlf { b"1" } else { b"0" });
         push_field(&mut out, "enc", doc.encoding.key().as_bytes());
@@ -6047,9 +7429,11 @@ struct SavedTab {
     encoding: Option<Encoding>,
     stamp: Option<Stamp>,
     text: Option<String>,
+    win: u64,
+    pane: Option<u64>,
 }
 
-fn parse_session(data: &[u8]) -> Option<(Vec<SavedTab>, usize)> {
+fn read_session(data: &[u8]) -> Option<(Vec<SavedTab>, usize, Vec<SavedWin>)> {
     let (rest, needs_end) = if let Some(rest) = data.strip_prefix(SESSION_HEADER) {
         (rest, true)
     } else {
@@ -6057,6 +7441,7 @@ fn parse_session(data: &[u8]) -> Option<(Vec<SavedTab>, usize)> {
     };
     let mut active = 0;
     let mut tabs: Vec<SavedTab> = Vec::new();
+    let mut windows = Vec::new();
     let mut ended = false;
     for (name, value) in read_fields(rest)? {
         if ended {
@@ -6065,7 +7450,10 @@ fn parse_session(data: &[u8]) -> Option<(Vec<SavedTab>, usize)> {
         let text = || String::from_utf8(value.clone()).ok();
         match name.as_str() {
             "active" => active = text()?.parse().unwrap_or(0),
-            "tab" => tabs.push(SavedTab { path: None, crlf: true, encoding: None, stamp: None, text: None }),
+            "tab" => tabs.push(SavedTab { path: None, crlf: true, encoding: None, stamp: None, text: None, win: 0, pane: None }),
+            "window" => windows.push(SavedWin::parse(windows.len() as u64, &text().unwrap_or_default())),
+            "win" => tabs.last_mut()?.win = text().and_then(|t| t.parse().ok()).unwrap_or(0),
+            "pane" => tabs.last_mut()?.pane = text().and_then(|t| t.parse().ok()),
             "path" => tabs.last_mut()?.path = Some(path_from_bytes(&value)),
             "crlf" => tabs.last_mut()?.crlf = value == b"1",
             "enc" => tabs.last_mut()?.encoding = Some(Encoding::from_key(&text()?)),
@@ -6082,7 +7470,7 @@ fn parse_session(data: &[u8]) -> Option<(Vec<SavedTab>, usize)> {
     if needs_end && !ended {
         return None;
     }
-    Some((tabs, active))
+    Some((tabs, active, windows))
 }
 
 #[derive(Debug)]
@@ -6104,17 +7492,19 @@ fn read_session_file(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-#[cfg(test)]
-fn load_session(next_id: &mut u64) -> Result<Option<(Vec<Doc>, usize, Vec<String>)>, SessionError> {
-    load_session_noting(next_id, &mut None)
+struct Loaded {
+    docs: Vec<Doc>,
+    active: usize,
+    missing: Vec<String>,
+    windows: Vec<SavedWin>,
 }
 
-fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<Option<(Vec<Doc>, usize, Vec<String>)>, SessionError> {
+fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<Option<Loaded>, SessionError> {
     let path = session_path();
     let backup = path.with_extension("bak");
-    let from_backup = || std::fs::read(&backup).ok().and_then(|d| parse_session(&d));
+    let from_backup = || std::fs::read(&backup).ok().and_then(|d| read_session(&d));
     let parsed = match read_session_file(&path) {
-        Ok(data) => match parse_session(&data) {
+        Ok(data) => match read_session(&data) {
             Some(p) => Some(p),
             None => {
                 let kept = (1..1000)
@@ -6155,14 +7545,15 @@ fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<O
             });
         }
     };
-    let Some((tabs, active)) = parsed else { return Ok(None) };
+    let Some((tabs, active, windows)) = parsed else { return Ok(None) };
+    let active_id = (*next_id + 1).saturating_add(active as u64);
 
     let mut docs = Vec::new();
     let mut missing = Vec::new();
     for tab in tabs {
         *next_id += 1;
         let id = *next_id;
-        let doc = match (tab.path, tab.text) {
+        let mut doc = match (tab.path, tab.text) {
             (Some(p), None) => match Doc::open(&p, id) {
                 Ok(d) => d,
                 Err(e) => {
@@ -6172,7 +7563,9 @@ fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<O
             },
             (Some(p), Some(text)) => {
                 let on_disk = match Doc::open(&p, id).ok() {
-                    Some(d) if d.text == text => {
+                    Some(mut d) if d.text == text => {
+                        d.win = tab.win;
+                        d.pane = tab.pane.unwrap_or(u64::MAX);
                         docs.push(d);
                         continue;
                     }
@@ -6189,21 +7582,14 @@ fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<O
                     path: Some(p),
                     text: Text::new(text),
                     saved_text,
-                    view: View::new(),
-                    undo: Undo::default(),
-                    same: std::cell::Cell::new(((0, 0), false)),
                     crlf: tab.crlf,
                     encoding,
                     stamp,
                     gone,
-                    emptied: false,
-                    no_room: false,
                     disk_unknown,
                     disk_hash,
-                    mixed_eol: false,
-                    unreadable_at: None,
                     unsettled: on_disk.as_ref().is_some_and(|d| d.unsettled),
-                    id,
+                    ..Doc::new(id)
                 }
             }
             (None, Some(text)) => {
@@ -6215,6 +7601,8 @@ fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<O
             }
             (None, None) => continue,
         };
+        doc.win = tab.win;
+        doc.pane = tab.pane.unwrap_or(u64::MAX);
         docs.push(doc);
     }
     if docs.is_empty() {
@@ -6222,10 +7610,10 @@ fn load_session_noting(next_id: &mut u64, note: &mut Option<String>) -> Result<O
             return Ok(None);
         }
         *next_id += 1;
-        return Ok(Some((vec![Doc::new(*next_id)], 0, missing)));
+        return Ok(Some(Loaded { docs: vec![Doc::new(*next_id)], active: 0, missing, windows: Vec::new() }));
     }
-    let active = active.min(docs.len() - 1);
-    Ok(Some((docs, active, missing)))
+    let active = docs.iter().position(|d| d.id == active_id).unwrap_or(active.min(docs.len() - 1));
+    Ok(Some(Loaded { docs, active, missing, windows }))
 }
 
 enum Instance {
@@ -6491,6 +7879,14 @@ fn set_window_icons() -> bool {
         if window == 0 || GetWindow(window, 4) != 0 {
             return false;
         }
+        give_icons(window);
+    }
+    true
+}
+
+#[cfg(windows)]
+unsafe fn give_icons(window: isize) {
+    unsafe {
         let module = GetModuleHandleW(std::ptr::null());
         for (which, metric) in [(1usize, 11), (0usize, 49)] {
             let size = GetSystemMetrics(metric);
@@ -6500,7 +7896,6 @@ fn set_window_icons() -> bool {
             }
         }
     }
-    true
 }
 
 #[cfg(not(windows))]
@@ -6518,6 +7913,30 @@ fn allow_foreground() {}
 
 fn dialog_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(text).min_size(Vec2::new(96.0, 30.0)).corner_radius(5.0)
+}
+
+fn ask<A: Copy>(ctx: &egui::Context, id: &str, message: &str, note: Option<&str>, answers: &[(&str, Option<Key>, A)]) -> Option<A> {
+    let mut answer = None;
+    egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(APP_NAME).size(15.0).strong());
+        ui.add_space(8.0);
+        ui.label(message);
+        if let Some(note) = note {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(note).weak());
+        }
+        ui.add_space(16.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for (label, key, value) in answers {
+                if ui.add(dialog_button(label)).clicked() || key.is_some_and(|key| ui.input(|i| i.key_pressed(key))) {
+                    answer = Some(*value);
+                }
+            }
+        });
+    });
+    answer
 }
 
 fn draw_cross(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
@@ -6668,28 +8087,31 @@ mod tests {
         dir
     }
 
-    impl Doc {
-        fn clone_for_test(&self) -> Doc {
-            Doc {
-                path: self.path.clone(),
-                text: self.text.clone(),
-                saved_text: self.saved_text.clone(),
-                view: self.view,
-                undo: self.undo.clone(),
-                same: std::cell::Cell::new(((0, 0), false)),
-                crlf: self.crlf,
-                encoding: self.encoding,
-                stamp: self.stamp,
-                gone: self.gone,
-                emptied: self.emptied,
-                no_room: self.no_room,
-                disk_unknown: self.disk_unknown,
-                disk_hash: self.disk_hash,
-                mixed_eol: self.mixed_eol,
-                unreadable_at: self.unreadable_at,
-                unsettled: self.unsettled,
-                id: self.id,
-            }
+    fn save_session(docs: &[Doc], active: usize) -> std::io::Result<()> {
+        write_session(&session_path(), &session_bytes(docs, active, &[])?)
+    }
+
+    fn parse_session(data: &[u8]) -> Option<(Vec<SavedTab>, usize)> {
+        read_session(data).map(|(tabs, active, _)| (tabs, active))
+    }
+
+    fn load_session(next_id: &mut u64) -> Result<Option<(Vec<Doc>, usize, Vec<String>)>, SessionError> {
+        load_session_noting(next_id, &mut None).map(|l| l.map(|l| (l.docs, l.active, l.missing)))
+    }
+
+    impl Text {
+        fn push_str(&mut self, more: &str) {
+            let end = self.len();
+            self.splice(end..end, more);
+        }
+
+        fn push(&mut self, c: char) {
+            self.push_str(c.encode_utf8(&mut [0; 4]));
+        }
+
+        fn clear(&mut self) {
+            let end = self.len();
+            self.splice(0..end, "");
         }
     }
 
@@ -6953,7 +8375,7 @@ mod tests {
         std::fs::remove_file(&g).unwrap();
         c.check_gone();
         assert!(c.dirty(), "a tab whose file was deleted must count as unsaved");
-        let mut back = c.clone_for_test();
+        let mut back = c.clone();
         std::fs::write(&g, "only copy on screen").unwrap();
         back.check_gone();
         assert!(!back.dirty(), "a file that comes back is no longer flagged");
@@ -7273,7 +8695,7 @@ mod tests {
         app.touch();
         app.flush_session();
         app.save_session_now();
-        eframe::App::on_exit(&mut app, None);
+        app.leaving();
         let mut next = 0;
         let (docs, _, _) = load_session(&mut next).unwrap().unwrap();
         assert_eq!(docs[0].text, "newest");
@@ -7438,7 +8860,7 @@ mod tests {
         app.new_tab();
         app.docs[1].text = "more".into();
         assert!(tick(&mut app, &ctx, true, true).contains(&ViewportCommand::CancelClose));
-        eframe::App::on_exit(&mut app, None);
+        app.leaving();
         app.remove_tab(1);
         app.remove_tab(0);
         assert!(app.quit);
@@ -7451,14 +8873,14 @@ mod tests {
         sandbox("exit-unseen");
         let mut first = app(Vec::new(), true);
         first.docs[0].text = "typed just before the exit".into();
-        eframe::App::on_exit(&mut first, None);
+        first.leaving();
         assert_eq!(kept(), vec![(None, "typed just before the exit".to_owned(), true)]);
 
         sandbox("exit-unseen-blocked");
         let mut second = app(Vec::new(), true);
         second.docs[0].text = "nowhere else to go".into();
         block_session_writes();
-        eframe::App::on_exit(&mut second, None);
+        second.leaving();
         assert_eq!(recovered(), vec!["nowhere else to go"]);
     }
 
@@ -7811,22 +9233,22 @@ mod tests {
         app.new_tab();
         let born = app.docs[1].id;
         screen.show(&mut app, Vec::new(), Modifiers::NONE);
-        assert_eq!(app.tab_born.contains_key(&born), animations_wanted(), "the new tab didn't grow in");
+        assert_eq!(app.w.panes[0].tab_born.contains_key(&born), animations_wanted(), "the new tab didn't grow in");
         screen.settle(&mut app);
-        assert!(app.tab_born.is_empty() && app.tab_ghosts.is_empty(), "the animation never finished");
+        assert!(app.w.panes[0].tab_born.is_empty() && app.w.panes[0].tab_ghosts.is_empty(), "the animation never finished");
         app.request_close_tab(1);
         screen.show(&mut app, Vec::new(), Modifiers::NONE);
-        assert_eq!(app.tab_ghosts.iter().any(|g| g.id == born), animations_wanted(), "the closed tab didn't shrink away");
+        assert_eq!(app.w.panes[0].tab_ghosts.iter().any(|g| g.id == born), animations_wanted(), "the closed tab didn't shrink away");
         assert_eq!(app.docs.len(), 1);
         screen.settle(&mut app);
-        assert!(app.tab_born.is_empty() && app.tab_ghosts.is_empty(), "a closed tab was left behind");
+        assert!(app.w.panes[0].tab_born.is_empty() && app.w.panes[0].tab_ghosts.is_empty(), "a closed tab was left behind");
         for _ in 0..5 {
             screen.press(&mut app, command(), Key::N);
         }
         screen.press(&mut app, command(), Key::W);
         screen.settle(&mut app);
         assert_eq!(app.docs.len(), 5);
-        assert!(app.tab_born.is_empty() && app.tab_ghosts.is_empty());
+        assert!(app.w.panes[0].tab_born.is_empty() && app.w.panes[0].tab_ghosts.is_empty());
     }
 
     #[test]
@@ -7871,7 +9293,7 @@ mod tests {
         a.text = "old one".into();
         let mut b = Doc::new(2);
         b.text = "old two".into();
-        save_session(&[a.clone_for_test(), b.clone_for_test()], 0).unwrap();
+        save_session(&[a.clone(), b.clone()], 0).unwrap();
         save_session(&[a, b], 0).unwrap();
         let mut first = app(Vec::new(), true);
         first.settings.close_with_last_tab = true;
@@ -7883,7 +9305,7 @@ mod tests {
         assert!(first.quit && first.allow_close);
         let ctx = egui::Context::default();
         tick(&mut first, &ctx, false, true);
-        eframe::App::on_exit(&mut first, None);
+        first.leaving();
         assert!(!session_path().exists() && !session_path().with_extension("bak").exists(), "closed tabs were kept after all");
         let second = app(Vec::new(), true);
         assert_eq!(texts(&second), vec![""]);
@@ -8089,7 +9511,7 @@ mod tests {
         tick(&mut app, &ctx, true, false);
         tick(&mut app, &ctx, false, false);
         assert!(tick(&mut app, &ctx, true, true).contains(&ViewportCommand::CancelClose), "it closed with text it could not keep");
-        eframe::App::on_exit(&mut app, None);
+        app.leaving();
         assert_eq!(std::fs::read_to_string(session_path().join("marker")).unwrap(), "still here");
         assert_eq!(recovered(), vec!["typed anyway"]);
     }
@@ -8150,7 +9572,7 @@ mod tests {
         assert!(app.quit);
         let ctx = egui::Context::default();
         tick(&mut app, &ctx, true, true);
-        eframe::App::on_exit(&mut app, None);
+        app.leaving();
         assert!(recovered().is_empty(), "text the user threw away was left in Recovered");
     }
 
@@ -8997,7 +10419,7 @@ mod tests {
         let mut next = 0;
         let loaded = load_session_noting(&mut next, &mut note);
         drop(held);
-        let (docs, _, _) = loaded.unwrap().unwrap();
+        let docs = loaded.unwrap().unwrap().docs;
         assert_eq!(docs[0].text, "older");
         let named = data_dir().join("session.unreadable");
         assert!(note.unwrap().contains(&named.display().to_string()));
@@ -9075,25 +10497,25 @@ mod tests {
         let mut app = app(vec![f.clone()], true);
         let mut screen = Screen::new(&mut app);
         screen.press(&mut app, command(), Key::F);
-        assert!(app.find_open);
+        assert!(app.w.find_open);
         assert_eq!(screen.focus(), Some(egui::Id::unique("find-field")), "the find box should take the keyboard");
         screen.show(&mut app, vec![egui::Event::Text("TWO".into())], Modifiers::NONE);
         screen.settle(&mut app);
-        assert_eq!(app.find_matches, vec![(4, 7), (12, 15)]);
-        assert_eq!(app.find_index, Some(0), "the first match should be the current one");
+        assert_eq!(app.w.find_matches, vec![(4, 7), (12, 15)]);
+        assert_eq!(app.w.find_index, Some(0), "the first match should be the current one");
         screen.press(&mut app, Modifiers::NONE, Key::Enter);
         screen.settle(&mut app);
-        assert_eq!(app.find_index, Some(1));
+        assert_eq!(app.w.find_index, Some(1));
         assert_eq!(screen.focus(), Some(egui::Id::unique("find-field")), "Enter should keep the keyboard in the find box");
         screen.press(&mut app, Modifiers::NONE, Key::Enter);
         screen.settle(&mut app);
-        assert_eq!(app.find_index, Some(0), "next after the last match goes back to the first");
+        assert_eq!(app.w.find_index, Some(0), "next after the last match goes back to the first");
         screen.press(&mut app, Modifiers::SHIFT, Key::F3);
         screen.settle(&mut app);
-        assert_eq!(app.find_index, Some(1));
+        assert_eq!(app.w.find_index, Some(1));
         screen.press(&mut app, Modifiers::NONE, Key::Escape);
         screen.settle(&mut app);
-        assert!(!app.find_open, "Escape should close the find box");
+        assert!(!app.w.find_open, "Escape should close the find box");
         assert_eq!(screen.focus(), editor_of(&app), "the keyboard goes back to the text");
         assert_eq!(selection_of(&screen, &app), Some((12, 15)), "the match stays selected");
         assert_eq!(texts(&app), vec!["one two one two"], "finding must never change the text");
@@ -9113,17 +10535,17 @@ mod tests {
         screen.press(&mut app, command(), Key::F);
         screen.show(&mut app, vec![egui::Event::Text("cat".into())], Modifiers::NONE);
         screen.settle(&mut app);
-        assert_eq!(app.find_matches.len(), 2);
+        assert_eq!(app.w.find_matches.len(), 2);
         app.docs[0].text = "cat dog cat cat".into();
         screen.settle(&mut app);
-        assert_eq!(app.find_matches.len(), 3, "matches follow the text as it changes");
+        assert_eq!(app.w.find_matches.len(), 3, "matches follow the text as it changes");
         app.active = 1;
         screen.settle(&mut app);
-        assert!(app.find_matches.is_empty(), "matches follow the tab being shown");
-        assert_eq!(app.find_index, None);
+        assert!(app.w.find_matches.is_empty(), "matches follow the tab being shown");
+        assert_eq!(app.w.find_index, None);
         app.asking = Some(app.docs[1].id);
         screen.settle(&mut app);
-        assert!(app.find_open, "a question hides the find box but doesn't close it");
+        assert!(app.w.find_open, "a question hides the find box but doesn't close it");
     }
 
     fn select(_screen: &Screen, app: &mut Stillpad, start: usize, end: usize) {
@@ -9142,11 +10564,11 @@ mod tests {
         screen.press(&mut app, command(), Key::F);
         screen.show(&mut app, vec![egui::Event::Text("cat".into())], Modifiers::NONE);
         screen.settle(&mut app);
-        assert_eq!(app.find_matches.len(), 3);
+        assert_eq!(app.w.find_matches.len(), 3);
         app.settings.match_case = true;
         screen.settle(&mut app);
-        assert_eq!(app.find_matches, vec![(4, 7)], "match case must leave out other capitals");
-        assert_eq!(app.find_index, Some(0));
+        assert_eq!(app.w.find_matches, vec![(4, 7)], "match case must leave out other capitals");
+        assert_eq!(app.w.find_index, Some(0));
         app.settings.status_bar = true;
         app.settings.save().unwrap();
         let back = Settings::load();
@@ -9164,20 +10586,20 @@ mod tests {
         select(&screen, &mut app, 5, 5);
         screen.press(&mut app, command(), Key::G);
         screen.settle(&mut app);
-        assert!(app.goto_open);
-        assert_eq!(app.goto_text, "2", "it starts on the line the cursor is on");
+        assert!(app.w.goto_open);
+        assert_eq!(app.w.goto_text, "2", "it starts on the line the cursor is on");
         assert_eq!(screen.focus(), Some(egui::Id::unique("goto-field")));
         screen.show(&mut app, vec![egui::Event::Text("3x".into())], Modifiers::NONE);
         screen.settle(&mut app);
-        assert_eq!(app.goto_text, "3", "only digits, replacing the number that was there");
+        assert_eq!(app.w.goto_text, "3", "only digits, replacing the number that was there");
         screen.press(&mut app, Modifiers::NONE, Key::Enter);
         screen.settle(&mut app);
-        assert!(!app.goto_open);
+        assert!(!app.w.goto_open);
         assert_eq!(screen.focus(), editor_of(&app), "the keyboard goes back to the text");
         assert_eq!(selection_of(&screen, &app), Some((8, 8)), "the cursor should be at the start of line 3");
         screen.press(&mut app, command(), Key::G);
         screen.settle(&mut app);
-        assert_eq!(app.goto_text, "3");
+        assert_eq!(app.w.goto_text, "3");
         screen.show(&mut app, vec![egui::Event::Text("99".into())], Modifiers::NONE);
         screen.press(&mut app, Modifiers::NONE, Key::Enter);
         screen.settle(&mut app);
@@ -9185,7 +10607,7 @@ mod tests {
         screen.press(&mut app, command(), Key::G);
         screen.press(&mut app, Modifiers::NONE, Key::Escape);
         screen.settle(&mut app);
-        assert!(!app.goto_open, "Escape closes it");
+        assert!(!app.w.goto_open, "Escape closes it");
         assert_eq!(selection_of(&screen, &app), Some((14, 14)), "Escape doesn't move the cursor");
         assert_eq!(texts(&app), vec!["one\ntwo\nthree\nfour"]);
     }
@@ -9202,13 +10624,13 @@ mod tests {
         select(&screen, &mut app, 9, 11);
         screen.settle(&mut app);
         assert_eq!((app.docs[0].text.words, app.docs[0].text.chars), (3, 13));
-        assert_eq!(app.place, (2, 4, 2), "line 2, column 4, two selected");
+        assert_eq!(app.w.place, (2, 4, 2), "line 2, column 4, two selected");
         screen.show(&mut app, vec![egui::Event::Text("!".into())], Modifiers::NONE);
         screen.settle(&mut app);
         assert_eq!((app.docs[0].text.words, app.docs[0].text.chars), (3, 12), "counts follow the text");
         screen.click(&mut app, 30.0, 640.0 - STATUS_HEIGHT / 2.0);
         screen.settle(&mut app);
-        assert!(app.goto_open, "clicking the line and column opens Go to line");
+        assert!(app.w.goto_open, "clicking the line and column opens Go to line");
     }
 
     #[test]
@@ -9337,13 +10759,13 @@ mod tests {
         select(&screen, &mut app, 6, 10);
         screen.press(&mut app, command(), Key::F);
         screen.settle(&mut app);
-        assert_eq!(app.find_text, "beta");
-        assert_eq!(app.find_index, Some(0));
+        assert_eq!(app.w.find_text, "beta");
+        assert_eq!(app.w.find_index, Some(0));
         screen.show(&mut app, vec![egui::Event::Text("x".into())], Modifiers::NONE);
         screen.settle(&mut app);
-        assert_eq!(app.find_text, "x", "typing replaces the picked text, which starts selected");
-        assert!(app.find_matches.is_empty());
-        assert_eq!(app.find_index, None);
+        assert_eq!(app.w.find_text, "x", "typing replaces the picked text, which starts selected");
+        assert!(app.w.find_matches.is_empty());
+        assert_eq!(app.w.find_index, None);
         assert_eq!(texts(&app), vec!["alpha beta alpha"]);
     }
 
@@ -9417,7 +10839,7 @@ mod tests {
         }
         assert!(app.save(0, false, false));
         changed_elsewhere(&f, b"new text from elsewhere");
-        app.was_focused = false;
+        app.w.was_focused = false;
         logic_on(&screen, &mut app);
         assert_eq!(app.docs[0].text, "new text from elsewhere", "coming back to the window should reload the tab");
         for _ in 0..4 {
@@ -9452,7 +10874,7 @@ mod tests {
         screen.press(&mut app, command(), Key::F);
         screen.show(&mut app, vec![egui::Event::Text("two".into())], Modifiers::NONE);
         screen.settle(&mut app);
-        assert!(app.find_matches.len() > 100);
+        assert!(app.w.find_matches.len() > 100);
         app.say("a message".to_owned());
         screen.settle(&mut app);
         changed_elsewhere(&f, "two\u{1F600}\n".as_bytes());
@@ -9460,7 +10882,7 @@ mod tests {
         logic_on(&screen, &mut app);
         assert_eq!(app.docs[0].text, "two\u{1F600}\n");
         screen.settle(&mut app);
-        assert_eq!(app.find_matches, vec![(0, 3)], "the matches still belong to the text from before the reload");
+        assert_eq!(app.w.find_matches, vec![(0, 3)], "the matches still belong to the text from before the reload");
         app.errors.clear();
         screen.settle(&mut app);
         screen.press(&mut app, Modifiers::NONE, Key::F3);
@@ -9481,11 +10903,11 @@ mod tests {
         screen.press(&mut app, command(), Key::F);
         screen.show(&mut app, vec![egui::Event::Text("two".into())], Modifiers::NONE);
         screen.settle(&mut app);
-        assert_eq!(app.find_matches, vec![(4, 7), (12, 15)]);
+        assert_eq!(app.w.find_matches, vec![(4, 7), (12, 15)]);
         app.request_close_tab(1);
         assert_eq!(app.asking, Some(app.docs[1].id));
         screen.settle(&mut app);
-        assert!(app.find_matches.is_empty(), "the matches of the other tab were kept for this one");
+        assert!(app.w.find_matches.is_empty(), "the matches of the other tab were kept for this one");
         assert_eq!(app.docs[1].text, "abcde\n");
     }
 
@@ -10535,7 +11957,7 @@ mod tests {
             }
         }
         screen.settle(&mut app);
-        assert!(app.tab_born.is_empty() && app.tab_ghosts.is_empty(), "seed {seed}: the tab animation never finished");
+        assert!(app.w.panes[0].tab_born.is_empty() && app.w.panes[0].tab_ghosts.is_empty(), "seed {seed}: the tab animation never finished");
         let mut ids: Vec<u64> = app.docs.iter().map(|d| d.id).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -10662,7 +12084,7 @@ mod tests {
         let mut app = app(Vec::new(), true);
         app.settings.close_with_last_tab = true;
         app.docs[0].text = "thrown away on purpose".into();
-        let bytes = session_bytes(&app.docs, 0).unwrap();
+        let bytes = session_bytes(&app.docs, 0, &[]).unwrap();
         let path = session_path();
         app.keeping = Some((
             std::thread::spawn(move || {
@@ -10738,7 +12160,7 @@ mod tests {
             eframe::App::ui(app, ui, &mut frame);
         });
         out.drop_without_applying_deltas();
-        eframe::App::on_exit(app, None);
+        app.leaving();
     }
 
     #[test]
@@ -10773,7 +12195,7 @@ mod tests {
         assert_eq!(app.docs.len(), 2, "the tab closed without asking about the letter just typed");
         assert!(app.asking.is_some());
         app.asking = None;
-        app.focus_editor = true;
+        app.w.focus_editor = true;
         screen.settle(&mut app);
         screen.show(&mut app, vec![typed("y"), pressed(command(), Key::S), typed("z")], command());
         screen.settle(&mut app);
@@ -10857,7 +12279,7 @@ mod tests {
         app.docs[0].text = "first\ntab".into();
         app.new_tab();
         app.docs[1].text = "sécond".into();
-        let good = session_bytes(&app.docs, 1).unwrap();
+        let good = session_bytes(&app.docs, 1, &[]).unwrap();
         let mut seed = 77u64;
         for at in 0..good.len() {
             for _ in 0..4 {
@@ -10955,5 +12377,751 @@ mod tests {
         assert!(!note.exists() && !new.exists());
         assert!(write_file(&f, b"later").is_ok());
         assert!(!std::fs::read_dir(data_dir()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(SWAP_NOTE)), "a good save left its note");
+    }
+
+    fn three_tabs() -> Stillpad {
+        let mut app = app(Vec::new(), true);
+        for (n, text) in ["one", "two", "three"].iter().enumerate() {
+            if n > 0 {
+                app.new_tab();
+            }
+            app.docs[n].text = Text::from(*text);
+        }
+        app
+    }
+
+    impl Screen {
+        fn drag(&mut self, app: &mut Stillpad, from: egui::Pos2, to: egui::Pos2, let_go: bool) {
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            self.show(app, vec![egui::Event::PointerMoved(from)], Modifiers::NONE);
+            self.show(app, vec![button(from, true)], Modifiers::NONE);
+            for part in [0.3, 0.7, 1.0] {
+                self.show(app, vec![egui::Event::PointerMoved(from + (to - from) * part)], Modifiers::NONE);
+            }
+            self.show(app, Vec::new(), Modifiers::NONE);
+            if let_go {
+                self.show(app, vec![button(to, false)], Modifiers::NONE);
+                self.show(app, Vec::new(), Modifiers::NONE);
+            }
+        }
+
+        fn tab(&self, app: &Stillpad, n: usize) -> egui::Pos2 {
+            app.w.panes.iter().flat_map(|p| &p.tab_rects).find(|r| r.0 == app.docs[n].id).unwrap().1.left_center() + Vec2::new(20.0, 5.0)
+        }
+    }
+
+    fn shown(app: &Stillpad) -> Vec<String> {
+        let top = |id| app.w.panes.iter().find(|p| p.id == id).unwrap().active;
+        app.w.shown.ids().into_iter().map(|id| app.docs[app.index_of(top(id)).unwrap()].text.to_string()).collect()
+    }
+
+    fn beside(app: &mut Stillpad, n: usize, target: usize, side: Side) {
+        app.sync_panes();
+        app.move_tab(app.docs[n].id, app.w.id, Drop::Pane(app.docs[target].pane, side));
+    }
+
+    fn in_panes(app: &Stillpad) -> Vec<Vec<String>> {
+        app.w.shown.ids().into_iter().map(|id| app.pane_tabs(id).iter().map(|i| app.docs[*i].text.to_string()).collect()).collect()
+    }
+
+    fn sound(app: &Stillpad) {
+        assert!(!app.docs.is_empty());
+        assert_eq!(app.docs[app.active].win, app.w.id, "the current tab is in another window");
+        assert_eq!(app.docs[app.active].pane, app.w.focus, "the current tab isn't in the pane in use");
+        let ids: Vec<u64> = app.windows().iter().map(|w| w.id).collect();
+        assert!(app.docs.iter().all(|d| ids.contains(&d.win)), "a tab has no window");
+        let mut all = Vec::new();
+        for w in app.windows() {
+            assert!(!app.tabs_of(w.id).is_empty(), "a window has no tabs");
+            let panes = w.shown.ids();
+            for doc in app.docs.iter().filter(|d| d.win == w.id) {
+                assert!(panes.contains(&doc.pane), "a tab is in no pane");
+            }
+            for pane in &panes {
+                let p = w.panes.iter().find(|p| p.id == *pane).expect("a pane has no tabs of its own");
+                assert!(app.docs.iter().any(|d| d.id == p.active && d.win == w.id && d.pane == *pane), "a pane shows a tab it doesn't have");
+            }
+            assert_eq!(w.panes.len(), panes.len());
+            all.extend(panes);
+        }
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(count, all.len(), "two panes are the same");
+    }
+
+    #[test]
+    fn dragging_a_tab_onto_the_text_splits_it() {
+        sandbox("split-drag");
+        let mut app = three_tabs();
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        let from = screen.tab(&app, 2);
+        screen.drag(&mut app, from, egui::pos2(930.0, 340.0), true);
+        assert_eq!(shown(&app), ["one", "three"], "the text that was showing should be on the left");
+        assert!(matches!(app.w.shown, Split::Pair { down: false, .. }));
+        assert_eq!(app.docs[app.active].text, "three");
+        screen.settle(&mut app);
+        let from = screen.tab(&app, 1);
+        screen.drag(&mut app, from, egui::pos2(720.0, 620.0), true);
+        assert_eq!(shown(&app), ["one", "three", "two"], "a pane should split again, one above the other");
+        assert_eq!(in_panes(&app), [["one"], ["three"], ["two"]]);
+        sound(&app);
+        app.save_tabs().unwrap();
+        let back = super::tests::app(Vec::new(), true);
+        assert_eq!(shown(&back), ["one", "three", "two"]);
+        assert_eq!(back.docs[back.active].text, "two");
+        assert!(matches!(&back.w.shown, Split::Pair { down: false, b, .. } if matches!(**b, Split::Pair { down: true, .. })));
+    }
+
+    #[test]
+    fn dragging_the_shown_tab_leaves_its_neighbour_beside_it() {
+        sandbox("split-own");
+        let mut app = three_tabs();
+        app.active = 1;
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        let from = screen.tab(&app, 1);
+        screen.drag(&mut app, from, egui::pos2(20.0, 340.0), true);
+        assert_eq!(shown(&app), ["two", "three"]);
+        assert_eq!(in_panes(&app), [vec!["two"], vec!["one", "three"]], "the other tabs stay on their own side");
+        assert_eq!(app.docs[app.active].text, "two");
+    }
+
+    #[test]
+    fn a_single_tab_or_a_cancelled_drag_never_splits() {
+        sandbox("split-none");
+        let mut app = app(Vec::new(), true);
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        let from = screen.tab(&app, 0);
+        screen.drag(&mut app, from, egui::pos2(930.0, 340.0), true);
+        screen.drag(&mut app, from, egui::pos2(1500.0, 340.0), true);
+        assert!(!app.w.shown.is_split() && app.others.is_empty());
+        let mut app = three_tabs();
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        let from = screen.tab(&app, 2);
+        screen.drag(&mut app, from, egui::pos2(930.0, 340.0), false);
+        assert!(app.drag.is_some_and(|d| matches!(d.to, Drop::Pane(_, Side::Right))));
+        assert_eq!(app.docs[app.active].text, "one", "the text that was showing should come back while dragging");
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        let up = egui::Event::PointerButton { pos: egui::pos2(930.0, 340.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        screen.show(&mut app, vec![up], Modifiers::NONE);
+        assert!(!app.w.shown.is_split() && app.drag.is_none());
+        assert_eq!(app.docs[app.active].text, "one");
+    }
+
+    #[test]
+    fn typing_goes_to_the_pane_that_was_clicked() {
+        sandbox("split-type");
+        let mut app = three_tabs();
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        beside(&mut app, 2, 0, Side::Right);
+        screen.settle(&mut app);
+        screen.show(&mut app, vec![egui::Event::Text("R".into())], Modifiers::NONE);
+        screen.click(&mut app, 200.0, 500.0);
+        screen.show(&mut app, vec![egui::Event::Text("L".into())], Modifiers::NONE);
+        assert_eq!(texts(&app), ["oneL", "two", "Rthree"]);
+        assert_eq!(shown(&app), ["oneL", "Rthree"], "clicking a pane mustn't change what is shown");
+    }
+
+    #[test]
+    fn each_pane_has_its_own_tabs() {
+        sandbox("split-tabs");
+        let mut app = three_tabs();
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        beside(&mut app, 2, 0, Side::Right);
+        screen.settle(&mut app);
+        let strips: Vec<egui::Rect> = app.w.panes.iter().map(|p| p.strip).collect();
+        assert!(strips.iter().all(|s| s.top() == 0.0), "tabs of the top panes belong in the title row");
+        assert!(app.w.panes[1].tab_rects[0].1.left() >= app.w.panes[1].rect.left(), "tabs should be above their own side");
+        assert_eq!(app.w.panes[1].body.top(), TAB_BAR_HEIGHT);
+        screen.press(&mut app, command(), Key::N);
+        assert_eq!(in_panes(&app), [vec!["one", "two"], vec!["three", ""]], "a new tab opens in the pane in use");
+        let left = screen.tab(&app, 1);
+        screen.click(&mut app, left.x, left.y);
+        assert_eq!(shown(&app), ["two", ""], "each side shows its own tab");
+        screen.press(&mut app, Modifiers::CTRL, Key::Tab);
+        assert_eq!(shown(&app), ["one", ""], "Ctrl+Tab stays in its pane");
+        sound(&app);
+        beside(&mut app, 1, 2, Side::Down);
+        screen.settle(&mut app);
+        let low = app.w.panes.iter().find(|p| p.id == app.w.focus).unwrap();
+        assert!(!low.in_bar && low.strip.top() == low.rect.top() && low.body.top() == low.strip.bottom(), "a lower pane has its tabs just above it");
+        let from = screen.tab(&app, app.active);
+        let to = app.w.panes[0].strip.left_center() + Vec2::new(5.0, 0.0);
+        screen.drag(&mut app, from, to, true);
+        assert_eq!(in_panes(&app)[0], ["two", "one"], "a tab dropped on another pane's tabs should join them");
+        assert_eq!(app.w.shown.ids().len(), 2, "a pane that gave away its last tab should close");
+        sound(&app);
+    }
+
+    #[test]
+    fn a_full_row_of_tabs_moves_with_its_arrows() {
+        sandbox("tab-arrows");
+        let mut app = three_tabs();
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        let rest = |screen: &mut Screen, app: &mut Stillpad| (0..5).for_each(|_| screen.settle(app));
+        rest(&mut screen, &mut app);
+        let buttons = 960.0 - WINDOW_BUTTON_WIDTH * 3.0;
+        assert_eq!(app.w.panes[0].strip.right(), buttons, "the tabs should reach the window buttons");
+        assert_eq!(app.w.panes[0].tab_view, app.w.panes[0].strip, "no arrows while there's room");
+        for _ in 0..17 {
+            app.new_tab();
+        }
+        rest(&mut screen, &mut app);
+        let seen = |app: &Stillpad, n: usize| {
+            let p = &app.w.panes[0];
+            p.tab_view.expand(0.6).contains_rect(p.tab_rects[n].1)
+        };
+        let view = app.w.panes[0].tab_view;
+        assert_eq!(view.right() + TAB_ARROW + PLUS_WIDTH, buttons, "no gap is left when the row is full");
+        assert!(seen(&app, 19) && !seen(&app, 0), "the tab in use should be in view");
+        let active = app.active;
+        let (left, right) = (view.left() - TAB_ARROW / 2.0, view.right() + TAB_ARROW / 2.0);
+        screen.click(&mut app, right, 24.0);
+        rest(&mut screen, &mut app);
+        assert!(seen(&app, 19), "it can't move past the end");
+        for _ in 0..6 {
+            screen.click(&mut app, left, 24.0);
+            rest(&mut screen, &mut app);
+        }
+        assert!(seen(&app, 0) && !seen(&app, 19), "the left arrow should reach the first tab");
+        assert_eq!(app.active, active, "the arrows move the tabs, they don't switch");
+        for n in 0..20 {
+            let mut clicks = 0;
+            while !seen(&app, n) {
+                screen.click(&mut app, right, 24.0);
+                rest(&mut screen, &mut app);
+                clicks += 1;
+                assert!(clicks < 6, "tab {n} can't be reached");
+            }
+        }
+        let from = screen.tab(&app, 19);
+        let id = app.docs[19].id;
+        screen.drag(&mut app, from, egui::pos2(left, 24.0), false);
+        for _ in 0..80 {
+            screen.show(&mut app, Vec::new(), Modifiers::NONE);
+        }
+        assert_eq!(app.index_of(id), Some(0), "a tab held over an arrow should travel along the row");
+        screen.show(&mut app, vec![egui::Event::PointerButton { pos: egui::pos2(left, 24.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        rest(&mut screen, &mut app);
+        while app.docs.len() > 3 {
+            app.remove_tab(app.docs.len() - 1);
+        }
+        rest(&mut screen, &mut app);
+        assert!((0..3).all(|n| seen(&app, n)) && app.w.panes[0].tab_off == 0.0, "the row should settle when there's room again");
+        sound(&app);
+    }
+
+    #[test]
+    fn resizing_draws_at_most_twenty_times_a_second() {
+        let ms = std::time::Duration::from_millis;
+        let start = std::time::Instant::now();
+        let mut pace = Pace { size: Vec2::ZERO, drawn: start, resized: None };
+        let size = |n: u64| Vec2::new(900.0, 600.0 + n as f32);
+        assert_eq!(pace.wait(size(0), start), ms(0), "the first frame never waits");
+        assert_eq!(pace.wait(size(0), start + ms(5)), ms(0), "a steady window never waits");
+        assert_eq!(pace.wait(size(1), start + ms(500)), ms(0), "one change of size is drawn at once");
+        let mut now = start + ms(500);
+        let mut last = now;
+        for n in 2..60 {
+            now += ms(8);
+            now += pace.wait(size(n), now);
+            assert!(now - last >= ms(50) && now - last <= ms(58), "frame {n} came after {:?}", now - last);
+            last = now;
+        }
+        assert_eq!(pace.wait(size(59), now + ms(10)), ms(40), "a repeat of the last size waits its turn too");
+        assert_eq!(pace.wait(size(59), now + ms(200)), ms(0), "typing isn't held up once the size settles");
+        assert_eq!(pace.wait(size(59), now + ms(201)), ms(0));
+    }
+
+    #[test]
+    fn the_text_is_rounded_except_under_its_tab() {
+        sandbox("round-text");
+        let mut app = three_tabs();
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        let corners = |app: &Stillpad, n: usize| {
+            let p = &app.w.panes[n];
+            let c = p.corners(p.body.with_min_x(p.body.left() + app.w.bar.left()));
+            [c.nw, c.ne, c.sw, c.se].map(|r| r > 0)
+        };
+        screen.settle(&mut app);
+        assert_eq!(corners(&app, 0), [false, true, true, true], "the first tab joins the text at its corner");
+        app.active = 1;
+        screen.settle(&mut app);
+        assert_eq!(corners(&app, 0), [true; 4], "with another tab in use that corner is round too");
+        beside(&mut app, 2, 0, Side::Right);
+        screen.settle(&mut app);
+        assert_eq!(app.w.panes.len(), 2);
+        assert_eq!(corners(&app, 0), [true; 4]);
+        assert_eq!(corners(&app, 1), [false, true, true, true], "each side has its own corners");
+    }
+
+    #[test]
+    fn every_pane_has_a_gap_that_moves_the_window() {
+        sandbox("pane-gap");
+        let mut app = three_tabs();
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        beside(&mut app, 2, 0, Side::Right);
+        beside(&mut app, 1, 2, Side::Down);
+        screen.settle(&mut app);
+        let gap = app.w.bar.left();
+        assert_eq!(app.w.panes.len(), 3);
+        for (numbers, between) in [(false, TAB_TOP), (true, 0.0)] {
+            app.settings.line_numbers = numbers;
+            screen.settle(&mut app);
+            let rect = |n: usize| app.w.panes[n].rect;
+            assert_eq!(rect(1).left() - rect(0).right(), between, "line numbers: {numbers}");
+            assert_eq!(rect(2).left() - rect(0).right(), between, "line numbers: {numbers}");
+        }
+        let rects: Vec<(egui::Rect, egui::Rect, egui::Rect)> = app.w.panes.iter().map(|p| (p.rect, p.strip, p.body)).collect();
+        for (rect, strip, body) in rects {
+            assert_eq!(strip.left(), rect.left() + gap);
+            for x in [rect.left() + gap / 2.0, strip.right() - 60.0] {
+                let mut moved = false;
+                let y = body.top() - 15.0;
+                let button = |pressed| egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                for events in [vec![egui::Event::PointerMoved(egui::pos2(x, y))], vec![button(true)], vec![egui::Event::PointerMoved(egui::pos2(x + 30.0, y))], vec![button(false)]] {
+                    screen.time += 0.1;
+                    let mut raw = window_state(true, false);
+                    raw.time = Some(screen.time);
+                    raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0)));
+                    raw.events = events;
+                    let mut frame = eframe::Frame::_new_kittest();
+                    let out = screen.ctx.run_ui(raw, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+                    moved |= out.viewport_output.values().any(|v| v.commands.contains(&ViewportCommand::StartDrag));
+                    out.drop_without_applying_deltas();
+                }
+                assert!(moved, "dragging at {x}, {y} should move the window");
+                screen.settle(&mut app);
+            }
+        }
+    }
+
+    #[test]
+    fn closing_the_last_tab_of_a_pane_closes_the_pane() {
+        sandbox("split-close");
+        let mut app = three_tabs();
+        app.active = 0;
+        beside(&mut app, 2, 0, Side::Right);
+        assert_eq!(in_panes(&app), [vec!["one", "two"], vec!["three"]]);
+        app.remove_tab(2);
+        assert_eq!(in_panes(&app), [["one", "two"]], "the room goes back to the other pane");
+        assert_eq!(app.docs[app.active].text, "one", "the other pane keeps showing what it showed");
+        beside(&mut app, 0, 1, Side::Up);
+        app.remove_tab(0);
+        assert_eq!(app.docs.len(), 1);
+        sound(&app);
+    }
+
+    #[test]
+    fn the_drag_cursor_stays_while_dragging_anywhere() {
+        sandbox("drag-cursor");
+        let mut app = three_tabs();
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        let from = screen.tab(&app, 2);
+        screen.drag(&mut app, from, egui::pos2(300.0, 300.0), false);
+        for (x, y) in [(300.0, 20.0), (700.0, 20.0), (2.0, 300.0), (958.0, 300.0), (500.0, 638.0), (-3.0, 300.0), (1500.0, 300.0), (400.0, -200.0), (-900.0, 900.0)] {
+            let out = screen.output(&mut app, vec![egui::Event::PointerMoved(egui::pos2(x, y))], Modifiers::NONE);
+            assert_eq!(out.cursor_icon, egui::CursorIcon::Grabbing, "at {x}, {y}");
+        }
+        let out = screen.output(&mut app, vec![egui::Event::PointerGone], Modifiers::NONE);
+        assert_eq!(out.cursor_icon, egui::CursorIcon::Grabbing, "as the pointer leaves the window");
+    }
+
+    fn torn() -> (Stillpad, Screen) {
+        let mut app = three_tabs();
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        let from = screen.tab(&app, 2);
+        screen.drag(&mut app, from, egui::pos2(1500.0, 340.0), true);
+        (app, screen)
+    }
+
+    #[test]
+    fn dragging_a_tab_outside_makes_a_window_and_everything_comes_back() {
+        sandbox("tear-out");
+        let (mut app, _) = torn();
+        assert_eq!(app.others.len(), 1);
+        assert_eq!(app.docs[2].win, 1);
+        assert_eq!(app.docs[app.active].text, "one");
+        sound(&app);
+        app.others[0].at = Some(Place { x: 50, y: 60, width: 700.0, height: 500.0, scale: 1.0 });
+        assert!(app.enter(1));
+        app.keep_before_exit().unwrap();
+        let mut back = super::tests::app(Vec::new(), true);
+        assert_eq!(texts(&back), ["one", "two", "three"]);
+        assert_eq!(back.others.len(), 1);
+        assert_eq!(back.others[0].born.map(|p| (p.x, p.y, p.width)), Some((50, 60, 700.0)));
+        assert_eq!(back.docs[2].win, 1);
+        assert!(back.enter(1));
+        assert_eq!(back.docs[back.active].text, "three");
+        sound(&back);
+    }
+
+    #[test]
+    fn closing_any_window_closes_them_all_and_keeps_every_tab() {
+        sandbox("close-all");
+        let (mut app, _) = torn();
+        app.enter(1);
+        let ctx = egui::Context::default();
+        let raw = window_state(true, true);
+        let _ = ctx.run_logic(&raw, |ctx| app.handle_close(ctx));
+        assert!(app.allow_close, "closing the second window should close Stillpad");
+        assert_eq!(app.docs.len(), 3);
+        let back = super::tests::app(Vec::new(), true);
+        assert_eq!((texts(&back).len(), back.others.len()), (3, 1));
+    }
+
+    #[test]
+    fn the_last_tab_closes_its_window_unless_it_is_the_last_window() {
+        sandbox("last-tabs");
+        let (mut app, _) = torn();
+        let third = app.index_of(app.docs[2].id).unwrap();
+        app.remove_tab(third);
+        assert!(app.others.is_empty(), "the second window should close with its last tab");
+        assert_eq!(texts(&app), ["one", "two"]);
+        assert!(!app.quit && !app.allow_close);
+        for on in [false, true] {
+            sandbox(&format!("last-tabs-{on}"));
+            let (mut app, _) = torn();
+            app.settings.close_with_last_tab = on;
+            app.remove_tab(0);
+            app.remove_tab(0);
+            assert_eq!(texts(&app), ["three"], "closing the first window's last tab leaves the other window");
+            assert!(app.others.is_empty() && !app.quit);
+            assert_eq!(app.root_gone, HIDE_FIRST);
+            sound(&app);
+            app.remove_tab(0);
+            assert_eq!(app.quit, on);
+            if !on {
+                assert_eq!(texts(&app), [""]);
+                sound(&app);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tab_can_be_dropped_into_another_window() {
+        sandbox("move-between");
+        let (mut app, mut screen) = torn();
+        app.w.screen = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(960.0, 640.0)));
+        app.others[0].screen = Some(egui::Rect::from_min_size(egui::pos2(2000.0, 0.0), Vec2::new(960.0, 640.0)));
+        let lay = |app: &mut Stillpad| {
+            app.enter(1);
+            let bar = egui::Rect::from_min_max(egui::pos2(49.0, 0.0), egui::pos2(700.0, 40.0));
+            app.lay_panes(egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(960.0, 640.0)), bar);
+            app.enter(0);
+        };
+        lay(&mut app);
+        let from = screen.tab(&app, 1);
+        screen.drag(&mut app, from, egui::pos2(2020.0, 340.0), true);
+        assert_eq!(app.tabs_of(1).len(), 2);
+        sound(&app);
+        lay(&mut app);
+        screen.settle(&mut app);
+        let from = screen.tab(&app, 0);
+        screen.drag(&mut app, from, egui::pos2(2300.0, 10.0), true);
+        assert!(app.others.is_empty(), "a window that gave away its last tab should close");
+        assert_eq!(app.docs.len(), 3);
+        assert_eq!(in_panes(&app), [vec!["two", "one"], vec!["three"]], "a tab dropped on a pane's tabs should join them");
+        assert_eq!(app.docs[app.active].text, "one");
+        sound(&app);
+    }
+
+    #[test]
+    fn a_windows_only_tab_can_split_another_window() {
+        sandbox("move-and-split");
+        let (mut app, _) = torn();
+        app.enter(1);
+        let target = app.others[0].shown.ids()[0];
+        app.move_tab(app.docs[app.active].id, 0, Drop::Pane(target, Side::Right));
+        assert!(app.others.is_empty() && app.w.id == 0);
+        assert_eq!(in_panes(&app), [vec!["one", "two"], vec!["three"]]);
+        sound(&app);
+    }
+
+    #[test]
+    fn a_file_open_in_another_window_is_shown_there() {
+        let dir = sandbox("other-window-file");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let (mut app, _) = torn();
+        app.enter(1);
+        app.open_path(&path);
+        app.enter(0);
+        app.open_path(&path);
+        assert_eq!(app.docs.len(), 4, "the file was opened twice");
+        assert_eq!(app.raise, Some(1));
+        app.enter(1);
+        assert_eq!(app.docs[app.active].text, "hello");
+    }
+
+    #[test]
+    fn a_file_changed_elsewhere_stays_in_its_window_and_pane() {
+        let dir = sandbox("reload-place");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "before").unwrap();
+        let (mut app, _) = torn();
+        app.enter(1);
+        app.open_path(&path);
+        beside(&mut app, 3, 2, Side::Right);
+        let place = (app.docs[3].win, app.docs[3].pane);
+        assert_eq!(place.0, 1);
+        app.enter(0);
+        changed_elsewhere(&path, b"after");
+        let reloaded = app.reload_changed();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(app.docs[3].text, "after");
+        assert_eq!((app.docs[3].win, app.docs[3].pane), place, "a reload moved the tab");
+        sound(&app);
+    }
+
+    #[test]
+    fn auto_save_never_changes_the_tab_in_use() {
+        let dir = sandbox("auto-save-place");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "disk").unwrap();
+        let mut app = app(vec![path.clone()], true);
+        app.settings.auto_save = true;
+        app.docs[0].text = "typed".into();
+        app.new_tab();
+        app.edited_at.insert(app.docs[0].id, app.now() - AUTO_SAVE_DELAY);
+        app.auto_save(&egui::Context::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed");
+        assert_eq!(app.active, 1, "auto save switched to the tab it saved");
+    }
+
+    #[test]
+    fn the_same_tab_is_shown_when_an_earlier_file_has_gone() {
+        let dir = sandbox("missing-before");
+        let paths: Vec<PathBuf> = ["a", "b", "c", "d"].iter().map(|n| dir.join(format!("{n}.txt"))).collect();
+        for path in &paths {
+            std::fs::write(path, path.file_stem().unwrap().to_str().unwrap()).unwrap();
+        }
+        let mut before = app(paths.clone(), true);
+        before.active = 1;
+        before.save_tabs().unwrap();
+        std::fs::remove_file(&paths[0]).unwrap();
+        let back = app(Vec::new(), true);
+        assert_eq!(back.docs[back.active].text, "b");
+    }
+
+    fn in_window(win: u64, closing: bool, place: Option<egui::Rect>) -> egui::RawInput {
+        let mut raw = window_state(true, closing);
+        let mut info = raw.viewports.remove(&egui::ViewportId::ROOT).unwrap();
+        info.outer_rect = place;
+        info.inner_rect = place;
+        info.native_pixels_per_point = Some(1.0);
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo::default());
+        raw.viewports.insert(viewport_of(win), info);
+        raw.viewport_id = viewport_of(win);
+        raw
+    }
+
+    #[test]
+    fn closing_a_second_window_tells_the_first_to_close() {
+        sandbox("close-second");
+        let (mut app, screen) = torn();
+        app.enter(1);
+        let out = screen.ctx.run_ui(in_window(1, true, None), |ui| app.handle_close(ui.ctx()));
+        assert!(app.allow_close);
+        assert!(out.viewport_output[&egui::ViewportId::ROOT].commands.contains(&ViewportCommand::Close), "Stillpad would stay running with no window");
+        out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_file_handed_over_opens_in_the_window_last_used() {
+        let dir = sandbox("handover-window");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "handed over").unwrap();
+        let (mut app, _) = torn();
+        app.front = 1;
+        app.incoming.lock().unwrap().as_mut().unwrap().push(vec![path]);
+        app.take_incoming(&egui::Context::default());
+        assert_eq!(app.w.id, 0);
+        assert_eq!((app.docs[3].text.as_str(), app.docs[3].win, app.raise), ("handed over", 1, Some(1)));
+        sound(&app);
+    }
+
+    #[test]
+    fn moving_a_second_window_is_kept_and_leaves_the_first_ones_place_alone() {
+        sandbox("second-place");
+        let (mut app, _) = torn();
+        let first = app.settings.window;
+        app.enter(1);
+        let ctx = egui::Context::default();
+        let go = |app: &mut Stillpad, x: f32| {
+            let rect = egui::Rect::from_min_size(egui::pos2(x, 90.0), Vec2::new(800.0, 600.0));
+            ctx.run_ui(in_window(1, false, Some(rect)), |ui| app.track_window(ui.ctx())).drop_without_applying_deltas();
+        };
+        go(&mut app, 100.0);
+        go(&mut app, 100.0);
+        app.session_changed = false;
+        go(&mut app, 100.0);
+        assert!(!app.session_changed, "a window that stays put should not be written again");
+        go(&mut app, 300.0);
+        assert!(app.session_changed, "the move would be forgotten");
+        assert_eq!(app.w.at.map(|p| p.x), Some(300));
+        assert_eq!(app.settings.window, first);
+    }
+
+    #[test]
+    fn the_window_left_over_hands_its_place_to_the_next_start() {
+        sandbox("left-over-place");
+        let (mut app, _) = torn();
+        let place = Some(Place { x: 70, y: 80, width: 700.0, height: 500.0, scale: 1.0 });
+        app.others[0].at = place;
+        app.remove_tab(0);
+        app.remove_tab(0);
+        assert!(app.others.is_empty());
+        if HIDE_FIRST {
+            assert_eq!(app.settings.window, place);
+            assert!(app.place_changed_at.is_some());
+        }
+    }
+
+    #[test]
+    fn a_cancelled_drag_goes_back_to_the_tab_in_use() {
+        sandbox("drag-cancel");
+        let mut app = three_tabs();
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        screen.settle(&mut app);
+        let from = screen.tab(&app, 2);
+        screen.drag(&mut app, from, from + Vec2::new(15.0, 0.0), false);
+        assert_eq!(app.docs[app.active].text, "three");
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        assert_eq!(app.docs[app.active].text, "one");
+        sound(&app);
+    }
+
+    #[test]
+    fn damaged_layouts_never_panic_or_lose_a_tab() {
+        let read = |text: &str| Split::read(text, &mut |n| n as u64 + 1);
+        let mut split = Split::Pane(1);
+        assert!(split.put(1, 2, Side::Right) && split.put(2, 3, Side::Up) && split.put(1, 4, Side::Left));
+        let mut text = String::new();
+        split.write(&|id| Some(id as usize - 1), &mut text);
+        assert_eq!(read(&text), Some(split));
+        let tame = |text: &str| Split::read(text, &mut |n| n.min(9) as u64);
+        for n in 0..text.len() {
+            let _ = tame(&text[..n]);
+            for c in ["(", ",", ")", "h", "9", "é", "-"] {
+                let _ = tame(&format!("{}{c}{}", &text[..n], &text[n + 1..]));
+            }
+        }
+        assert_eq!(read("hNaN(0,1)"), None);
+        assert_eq!(read(&"h0.5(".repeat(100_000)), None);
+        sandbox("damaged-windows");
+        let docs = [Doc::new(1), Doc::new(2)];
+        for layout in ["", "h0.5(0", "7", "v2(1,0)", "h0.5(0,0)", "h0.5(0,99999999999999999999999)", "v0.5(h0.5(1,1),x)"] {
+            let mut bytes = session_bytes(&docs, 0, &[]).unwrap();
+            let at = SESSION_HEADER.len();
+            let mut extra = Vec::new();
+            push_field(&mut extra, "window", format!("- 0 99 {layout}").as_bytes());
+            bytes.splice(at..at, extra);
+            std::fs::write(session_path(), &bytes).unwrap();
+            let back = super::tests::app(Vec::new(), true);
+            assert_eq!(back.docs.len(), 2, "{layout}");
+            sound(&back);
+        }
+    }
+
+    #[test]
+    fn random_splits_moves_and_closes_never_lose_text() {
+        sandbox("random-windows");
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut roll = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        let ctx = egui::Context::default();
+        for round in 0..60 {
+            let _ = std::fs::remove_file(session_path());
+            let _ = std::fs::remove_file(session_path().with_extension("bak"));
+            let mut app = three_tabs();
+            app.use_session = false;
+            let mut kept: Vec<String> = texts(&app);
+            for step in 0..60 {
+                let wins: Vec<u64> = app.windows().iter().map(|w| w.id).collect();
+                app.enter(wins[roll(wins.len())]);
+                app.sync_panes();
+                let mine = app.tabs();
+                let i = mine[roll(mine.len())];
+                let id = app.docs[i].id;
+                let side = [Side::Left, Side::Right, Side::Up, Side::Down][roll(4)];
+                let to_pane = |app: &Stillpad, win: u64, n: usize| {
+                    let there = app.windows().into_iter().find(|w| w.id == win).unwrap().shown.ids();
+                    there[n % there.len()]
+                };
+                let target = to_pane(&app, app.w.id, roll(100));
+                match roll(7) {
+                    0 => {
+                        app.new_tab();
+                        let text = format!("{round}-{step}");
+                        let at = app.active;
+                        app.docs[at].text = Text::from(text.as_str());
+                        kept.push(text);
+                    }
+                    1 => app.move_tab(id, app.w.id, Drop::Pane(target, side)),
+                    2 => app.move_tab(id, app.w.id, Drop::Tabs(target, None)),
+                    3 if mine.len() > 1 => {
+                        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.tear_out(id, ctx, egui::pos2(5.0, 5.0)));
+                    }
+                    4 => {
+                        let win = wins[roll(wins.len())];
+                        if win != app.w.id {
+                            let there = to_pane(&app, win, roll(100));
+                            app.move_tab(id, win, if roll(2) == 0 { Drop::Tabs(there, None) } else { Drop::Pane(there, side) });
+                        }
+                    }
+                    5 if app.docs.len() > 1 => {
+                        let any = roll(app.docs.len());
+                        let text = app.docs[any].text.to_string();
+                        kept.retain(|t| *t != text);
+                        app.remove_tab(any);
+                    }
+                    _ => app.active = i,
+                }
+                app.sync_panes();
+                sound(&app);
+                let mut now = texts(&app);
+                now.sort();
+                kept.sort();
+                assert_eq!(now, kept, "round {round}, step {step}");
+            }
+            app.save_tabs().unwrap();
+            let back = super::tests::app(Vec::new(), true);
+            sound(&back);
+            assert_eq!(texts(&back), texts(&app));
+            assert_eq!(back.windows().len(), app.windows().len());
+            let layout = |app: &Stillpad| -> Vec<(usize, usize, usize)> {
+                let wins: Vec<u64> = app.windows().iter().map(|w| w.id).collect();
+                app.docs
+                    .iter()
+                    .map(|d| {
+                        let w = app.windows().into_iter().find(|w| w.id == d.win).unwrap();
+                        let pane = w.shown.ids().iter().position(|p| *p == d.pane).unwrap();
+                        let top = w.panes.iter().any(|p| p.active == d.id);
+                        (wins.iter().position(|w| *w == d.win).unwrap(), pane, usize::from(top))
+                    })
+                    .collect()
+            };
+            assert_eq!(layout(&back), layout(&app), "round {round}: the tabs came back in different places");
+        }
     }
 }

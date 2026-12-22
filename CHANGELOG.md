@@ -1,5 +1,19 @@
 # Changelog
 
+## Next
+
+- Split the window: drag a tab onto the text, and it opens on the half you drop it on, left, right, top or bottom. Drop more tabs to split a side again. Each side has its own tabs above it: drag tabs between them, and a side closes when its last tab does. Drag the edge between sides to resize them, or double-click it for equal halves; a line shows when the mouse is over it.
+- More than one window: drag a tab outside the window to give it a window of its own, or drop it into another Stillpad window to move it there. Esc cancels a drag.
+- When there are more tabs than fit, arrows at each end of the tabs move them along, and + stays in view. Hold a dragged tab over an arrow to carry it further along.
+- The text area has rounded corners, and with line numbers off there is a small gap between sides next to each other.
+- The tabs now reach the window buttons. Drag the stones, or the gap left of a side's tabs, to move the window.
+- Fixed resizing the window freezing the whole PC for seconds at a time on some Windows PCs with Intel graphics. On Intel graphics the window now redraws less often while it is being resized.
+- Stillpad now has one way of drawing on each system: OpenGL on Windows and Linux, Metal on Mac. If that can't start, it says so instead of trying another.
+- The Windows program is about half the size it was.
+- Fixed auto save switching you to the tab it had just saved, if you had moved to another tab since typing in it.
+- Fixed Stillpad sometimes showing a different tab at start, when a file that was open last time had been deleted or moved.
+- Closing any window closes them all, and they all come back next time, with their tabs, panes, sizes and places. To close just one window, close its last tab.
+
 ## 0.5.0 (2026-12-21)
 
 - A new text area, written for Stillpad. It lays out only what is on screen, so files of hundreds of megabytes open in seconds and stay quick to scroll and type in. There is no size limit; a file too big for the free memory gets a message instead of a crash.
