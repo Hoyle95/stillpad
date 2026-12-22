@@ -1,6 +1,6 @@
 # Changelog
 
-## Next
+## 0.6.0 (2026-12-22)
 
 - Split the window: drag a tab onto the text, and it opens on the half you drop it on, left, right, top or bottom. Drop more tabs to split a side again. Each side has its own tabs above it: drag tabs between them, and a side closes when its last tab does. Drag the edge between sides to resize them, or double-click it for equal halves; a line shows when the mouse is over it.
 - More than one window: drag a tab outside the window to give it a window of its own, or drop it into another Stillpad window to move it there. Esc cancels a drag.
