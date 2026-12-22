@@ -18,6 +18,7 @@ const ICON_BOX: f32 = 36.0;
 const ICON_SLOT: f32 = ICON_BOX + ICON_GAP * 2.0;
 const NUMBER_LEFT: f32 = 9.0;
 const NUMBER_RIGHT: f32 = 4.0;
+const NUMBER_DIGITS: usize = 2;
 const TAB_MIN_WIDTH: f32 = 90.0;
 const TAB_MAX_WIDTH: f32 = 220.0;
 const EDITOR_FONT_SIZE: u32 = 15;
@@ -2373,7 +2374,7 @@ impl Stillpad {
         if !self.settings.line_numbers {
             return 0.0;
         }
-        let digits = self.docs[doc].text.line_count().to_string().len();
+        let digits = self.docs[doc].text.line_count().to_string().len().max(NUMBER_DIGITS);
         (NUMBER_LEFT + digits as f32 * digit + NUMBER_RIGHT).ceil()
     }
 
@@ -4030,6 +4031,7 @@ impl Stillpad {
         let p = palette(ui.ctx().theme());
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, p.bar);
+        self.move_window(ui, rect, "status-drag");
         let (at, start, end) = self.cursor_of();
         let doc = &self.docs[self.active];
         let version = doc.text.version();
@@ -4052,9 +4054,10 @@ impl Stillpad {
         let place_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 8.0, rect.top()), Vec2::new(place_w + 12.0, rect.height()));
         let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
         let place_resp = ui
-            .interact(place_rect, ui.scope_id().with("place"), Sense::click())
+            .interact(place_rect, ui.scope_id().with("place"), Sense::click_and_drag())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(format!("Go to line ({key}+G)"));
+        self.drag_window(&place_resp);
         if place_resp.hovered() {
             ui.painter().rect_filled(place_rect.shrink2(Vec2::new(0.0, 3.0)), 4.0, p.button_hover);
         }
@@ -4185,7 +4188,13 @@ impl Stillpad {
         }
     }
 
-    fn move_window(&mut self, ui: &egui::Ui, rect: egui::Rect, id: impl std::hash::Hash + std::fmt::Debug) {
+    fn drag_window(&self, resp: &egui::Response) {
+        if resp.drag_started_by(egui::PointerButton::Primary) && !self.w.on_edge {
+            resp.ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
+
+    fn move_window(&mut self, ui: &egui::Ui, rect: egui::Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Option<egui::Pos2> {
         let ctx = ui.ctx();
         let drag = ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag());
         let now = ctx.input(|i| i.time);
@@ -4196,9 +4205,10 @@ impl Stillpad {
         if twice {
             let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-        } else if drag.drag_started() && !self.w.on_edge {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        } else {
+            self.drag_window(&drag);
         }
+        drag.interact_pointer_pos().filter(|_| drag.clicked() && !twice)
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
@@ -4231,9 +4241,7 @@ impl Stillpad {
         let icon_size = icon_px as f32 / ppp;
         let icon_min = ((icon_rect.center() - Vec2::splat(icon_size / 2.0)) * ppp).round() / ppp;
         let icon_draw = egui::Rect::from_min_size(icon_min, Vec2::splat(icon_size));
-        if icon_resp.drag_started() && !self.w.on_edge {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
+        self.drag_window(&icon_resp);
         if icon_resp.hovered() {
             ui.painter().rect_filled(icon_rect, 6.0, p.button_hover);
         }
@@ -4505,6 +4513,9 @@ impl Stillpad {
         } else {
             tabs_rect
         };
+        let fit = ((view.width() + 2.0) / (TAB_MIN_WIDTH + 2.0)).floor();
+        let tab_w = if full && fit >= 1.0 { (view.width() + 2.0) / fit - 2.0 } else { tab_w };
+        let step = tab_w + 2.0;
         let mut total = 0.0;
         let mut active_at = 0.0;
         for slot in &slots {
@@ -4532,18 +4543,16 @@ impl Stillpad {
             ];
             let held = ctx.pointer_interact_pos().filter(|_| self.drag.is_some_and(|d| d.win == self.w.id));
             for (rect, way, more) in ends {
-                let sense = if more { Sense::click() } else { Sense::hover() };
+                let sense = if more { Sense::click_and_drag() } else { Sense::drag() };
                 let resp = ui.interact(rect, ui.scope_id().with(("slide", id, way > 0.0)), sense);
+                self.drag_window(&resp);
                 let r = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - tab_h / 2.0), Vec2::new(arrow_w - 4.0, 28.0));
                 if more && resp.hovered() {
                     ui.painter().rect_filled(r, 5.0, p.button_hover);
                 }
                 draw_side_chevron(ui.painter(), r.center(), 4.5, way, if more { p.text_dim } else { p.text_dim.gamma_multiply(0.35) });
                 if more && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    let step = tab_w + 2.0;
-                    let tabs = ((view.width() / step).floor() - 1.0).max(1.0);
-                    let from = pane.tab_to / step;
-                    pane.tab_to = step * if way > 0.0 { (from + 0.01).floor() + tabs } else { (from - 0.01).ceil() - tabs };
+                    pane.tab_to += way * step;
                     self.w.focus_editor = true;
                 } else if more && held.is_some_and(|pos| rect.contains(pos)) {
                     pane.tab_to += way * TAB_DRAG_SLIDE * dt;
@@ -4551,6 +4560,9 @@ impl Stillpad {
                     ctx.request_repaint();
                 }
             }
+        }
+        if !self.drag.is_some_and(|d| d.win == self.w.id) {
+            pane.tab_to = (pane.tab_to / step).round() * step;
         }
         pane.tab_to = pane.tab_to.clamp(0.0, most);
         if (pane.tab_to - pane.tab_off).abs() < 0.5 || fresh || !animations_wanted() {
@@ -4668,7 +4680,8 @@ impl Stillpad {
 
         let plus_x = if full { tabs_rect.right() - plus_w } else { tabs_rect.left() + total };
         let plus_rect = egui::Rect::from_min_size(egui::pos2(plus_x, tabs_rect.top()), Vec2::new(plus_w, TAB_BAR_HEIGHT));
-        let plus_resp = ui.interact(plus_rect, ui.scope_id().with(("plus", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let plus_resp = ui.interact(plus_rect, ui.scope_id().with(("plus", id)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        self.drag_window(&plus_resp);
         let r = egui::Rect::from_center_size(egui::pos2(plus_rect.center().x, plus_rect.bottom() - tab_h / 2.0), Vec2::splat(28.0));
         if plus_resp.hovered() {
             ui.painter().rect_filled(r, 5.0, p.button_hover);
@@ -4837,6 +4850,7 @@ impl Stillpad {
             }
             self.docs[active].view.widest.1
         };
+        let on_number = if line_numbers && !dialog { self.move_window(ui, gutter, ("numbers", doc_id)) } else { None };
         let doc = &mut self.docs[active];
         doc.clamp_view();
         if let Some((a, b, how)) = select {
@@ -4851,13 +4865,23 @@ impl Stillpad {
         }
 
         let focused = ctx.memory(|m| m.has_focus(id));
-        let resp = ui.interact(area, id, if dialog { Sense::hover() } else { Sense::click_and_drag() });
+        let resp = ui.interact(text_rect, id, if dialog { Sense::hover() } else { Sense::click_and_drag() });
         settle(ui, &lay, &doc.text, &mut doc.view, view_h);
         let mut shown = visible(ui, &lay, &doc.text, &doc.view, view_h);
         let version = doc.text.version();
         let origin_x = text_rect.left() + pad_left;
 
-        let pressed = !dialog && resp.hovered() && ctx.input(|i| i.pointer.primary_pressed());
+        let pressed = on_number.is_some() || (!dialog && resp.hovered() && ctx.input(|i| i.pointer.primary_pressed()));
+        if let Some(pos) = on_number {
+            let (at, _) = byte_at(&doc.text, &shown, Vec2::new(0.0, pos.y - text_rect.top()));
+            doc.drop_preedit();
+            doc.view.put(doc.text.line_start(doc.text.line_of(at)), false);
+            doc.view.next_row = true;
+            doc.view.h_pos = None;
+            doc.view.touched = now;
+            doc.undo.last = None;
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
         if !dialog {
             if resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::Text);
@@ -12872,19 +12896,27 @@ mod tests {
         screen.click(&mut app, right, 24.0);
         rest(&mut screen, &mut app);
         assert!(seen(&app, 19), "it can't move past the end");
-        for _ in 0..6 {
+        let first = |app: &Stillpad| (0..20).find(|n| seen(app, *n)).unwrap();
+        while first(&app) > 0 {
+            let before = first(&app);
             screen.click(&mut app, left, 24.0);
             rest(&mut screen, &mut app);
+            assert_eq!(first(&app), before - 1, "the left arrow moves along one tab");
         }
         assert!(seen(&app, 0) && !seen(&app, 19), "the left arrow should reach the first tab");
         assert_eq!(app.active, active, "the arrows move the tabs, they don't switch");
+        screen.click(&mut app, right, 24.0);
+        rest(&mut screen, &mut app);
+        assert_eq!(first(&app), 1, "the right arrow moves along one tab");
+        screen.click(&mut app, left, 24.0);
+        rest(&mut screen, &mut app);
         for n in 0..20 {
             let mut clicks = 0;
             while !seen(&app, n) {
                 screen.click(&mut app, right, 24.0);
                 rest(&mut screen, &mut app);
                 clicks += 1;
-                assert!(clicks < 6, "tab {n} can't be reached");
+                assert!(clicks < 3, "tab {n} can't be reached");
             }
         }
         let from = screen.tab(&app, 19);
@@ -12902,6 +12934,51 @@ mod tests {
         rest(&mut screen, &mut app);
         assert!((0..3).all(|n| seen(&app, n)) && app.w.panes[0].tab_off == 0.0, "the row should settle when there's room again");
         sound(&app);
+    }
+
+    #[test]
+    fn each_arrow_click_moves_one_whole_tab_at_any_width() {
+        sandbox("tab-steps");
+        let mut app = three_tabs();
+        for _ in 0..17 {
+            app.new_tab();
+        }
+        let mut screen = Screen::new(&mut app);
+        for wide in [420.0, 503.0, 640.0, 777.0, 960.0, 1111.0, 1500.0] {
+            let size = Vec2::new(wide, 640.0);
+            let rest = |screen: &mut Screen, app: &mut Stillpad| (0..30).for_each(|_| frame_at(screen, app, size, 1.0, Vec::new()));
+            app.active = 19;
+            rest(&mut screen, &mut app);
+            let whole = |app: &Stillpad| {
+                let p = &app.w.panes[0];
+                let inside: Vec<usize> = (0..20).filter(|n| p.tab_view.expand(0.6).contains_rect(p.tab_rects[*n].1)).collect();
+                let touching = (0..20).filter(|n| p.tab_view.shrink(0.6).intersects(p.tab_rects[*n].1)).count();
+                assert_eq!(inside.len(), touching, "width {wide}: a tab is cut off");
+                inside[0]
+            };
+            let mut first = whole(&app);
+            assert!(first > 0, "width {wide}: the row should be full");
+            for way in [-1i32, 1] {
+                let view = app.w.panes[0].tab_view;
+                let x = if way < 0 { view.left() - TAB_ARROW / 2.0 } else { view.right() + TAB_ARROW / 2.0 };
+                for _ in 0..if way < 0 { first } else { 20 } {
+                    let pos = egui::pos2(x, 24.0);
+                    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
+                        frame_at(&mut screen, &mut app, size, 1.0, vec![event]);
+                    }
+                    rest(&mut screen, &mut app);
+                    let now = whole(&app);
+                    if way > 0 && now == first {
+                        break;
+                    }
+                    assert_eq!(now as i32, first as i32 + way, "width {wide}: one click, one tab");
+                    first = now;
+                }
+            }
+            let p = &app.w.panes[0];
+            assert!((p.tab_rects[19].1.right() - p.tab_view.right()).abs() < 1.0, "width {wide}: no gap is left at the end");
+        }
     }
 
     #[test]
@@ -12987,7 +13064,7 @@ mod tests {
             let number = text.galley.rect.translate(text.pos.to_vec2());
             assert!(number.left() >= clip.left() + NUMBER_LEFT - 0.5, "{lines} lines at {size}: {number:?} in {clip:?}");
             assert!(number.right() <= clip.right(), "{lines} lines at {size}: {number:?} in {clip:?}");
-            let spare = clip.width() - number.width();
+            let spare = clip.width() - number.width() * if lines < 10 { 2.0 } else { 1.0 };
             let stones = app.w.bar.left();
             assert!(clip.width() == stones || (clip.width() > stones && spare <= NUMBER_LEFT + NUMBER_RIGHT + 2.5), "{lines} lines at {size}: {spare} px spare");
             assert_eq!(clip.right(), app.w.panes[0].strip.left(), "{lines} lines at {size}: the text starts with the first tab");
@@ -13017,7 +13094,7 @@ mod tests {
         }
         app.settings.line_numbers = true;
         let mut last = 0.0;
-        for lines in [9, 99, 999, 99_999] {
+        for lines in [9, 999, 9_999, 99_999] {
             for i in 0..app.docs.len() {
                 app.docs[i].text = "\n".repeat(lines - 1).as_str().into();
             }
@@ -13025,6 +13102,7 @@ mod tests {
             let digit = screen.ctx.fonts_mut(|f| f.layout_no_wrap("0".into(), FontId::monospace(app.settings.font_size as f32), Color32::WHITE).size().x);
             let wide = app.number_width(0, digit);
             assert!(wide > last, "{lines} lines");
+            assert!(wide >= digit * 2.0 + NUMBER_LEFT + NUMBER_RIGHT, "{lines} lines: there's always room for two digits");
             last = wide;
             for p in &app.w.panes {
                 let start = if p.rect.left() == 0.0 { stones.max(wide) } else { p.rect.left() + wide };
@@ -13093,6 +13171,67 @@ mod tests {
                 screen.settle(&mut app);
             }
         }
+    }
+
+    #[test]
+    fn everything_but_tabs_and_text_moves_the_window() {
+        sandbox("drag-anywhere");
+        let mut app = three_tabs();
+        app.settings.line_numbers = true;
+        app.settings.status_bar = true;
+        for _ in 0..17 {
+            app.new_tab();
+        }
+        app.docs[19].text = "one\ntwo\nthree\nfour".into();
+        let mut screen = Screen::new(&mut app);
+        for _ in 0..5 {
+            screen.settle(&mut app);
+        }
+        let moves = |screen: &mut Screen, app: &mut Stillpad, from: egui::Pos2| {
+            let mut moved = false;
+            let button = |pressed| egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            for event in [egui::Event::PointerMoved(from), button(true), egui::Event::PointerMoved(from + Vec2::new(30.0, 5.0)), button(false)] {
+                screen.time += 0.1;
+                let mut raw = window_state(true, false);
+                raw.time = Some(screen.time);
+                raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0)));
+                raw.events = vec![event];
+                let mut frame = eframe::Frame::_new_kittest();
+                let out = screen.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+                moved |= out.viewport_output.values().any(|v| v.commands.contains(&ViewportCommand::StartDrag));
+                out.drop_without_applying_deltas();
+            }
+            screen.settle(app);
+            moved
+        };
+        let view = app.w.panes[0].tab_view;
+        let before = (app.docs.len(), app.active, app.w.panes[0].tab_to);
+        let low = 640.0 - STATUS_HEIGHT / 2.0;
+        for (what, x, y) in [
+            ("the stones", 24.0, 20.0),
+            ("the left arrow", view.left() - TAB_ARROW / 2.0, 24.0),
+            ("the right arrow", view.right() + TAB_ARROW / 2.0, 24.0),
+            ("the plus", view.right() + TAB_ARROW + PLUS_WIDTH / 2.0, 24.0),
+            ("the numbers", 20.0, 60.0),
+            ("under the numbers", 20.0, 400.0),
+            ("the line and column", 30.0, low),
+            ("the middle of the status bar", 400.0, low),
+            ("the end of the status bar", 930.0, low),
+        ] {
+            assert!(moves(&mut screen, &mut app, egui::pos2(x, y)), "dragging {what} should move the window");
+            assert_eq!((app.docs.len(), app.active, app.w.panes[0].tab_to), before, "dragging {what} did something else too");
+            assert!(!app.w.goto_open, "dragging {what} opened Go to line");
+        }
+        let tab = screen.tab(&app, 19);
+        for (what, at) in [("text", egui::pos2(300.0, 70.0)), ("a tab", tab)] {
+            assert!(!moves(&mut screen, &mut app, at), "dragging {what} should not move the window");
+        }
+        app.active = app.index_of(app.docs[app.active].id).unwrap();
+        let line = screen.ctx.fonts_mut(|f| f.layout_no_wrap("0".into(), FontId::monospace(app.settings.font_size as f32), Color32::WHITE).size().y) + 2.0;
+        screen.click(&mut app, 20.0, TAB_BAR_HEIGHT + TOP_PAD + line * 2.5);
+        assert_eq!(app.docs[app.active].view.range(), (8, 8), "clicking a number puts the cursor on its line");
+        screen.show(&mut app, vec![egui::Event::Text("x".into())], Modifiers::NONE);
+        assert_eq!(app.docs[app.active].text, "one\ntwo\nxthree\nfour");
     }
 
     #[test]

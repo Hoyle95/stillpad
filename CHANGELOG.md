@@ -4,11 +4,11 @@
 
 - Split the window: drag a tab onto the text, and it opens on the half you drop it on, left, right, top or bottom. Drop more tabs to split a side again. Each side has its own tabs above it: drag tabs between them, and a side closes when its last tab does. Drag the edge between sides to resize them, or double-click it for equal halves; a line shows when the mouse is over it.
 - More than one window: drag a tab outside the window to give it a window of its own, or drop it into another Stillpad window to move it there. Esc cancels a drag.
-- When there are more tabs than fit, arrows at each end of the tabs move them along, and + stays in view. Hold a dragged tab over an arrow to carry it further along.
+- When there are more tabs than fit, arrows at each end of the tabs move them along one at a time, and + stays in view. Hold a dragged tab over an arrow to carry it further along.
 - When more than one tab is Untitled, they are numbered: Untitled 1, Untitled 2 and so on. Each keeps its number, even after you close and reopen Stillpad.
 - Line numbers are always the same size as the text. Their column lines up with the first tab, and widens for longer files, moving the tabs along.
 - The text area has rounded corners, except where it touches the edge of the window, and with line numbers off there is a small gap between sides next to each other.
-- The tabs now reach the window buttons. Drag the stones, or any empty space beside the tabs, to move the window.
+- The tabs now reach the window buttons. Drag anything that isn't a tab or the text to move the window: the stones, the line numbers, the status bar or any empty space.
 - Fixed resizing the window freezing the whole PC for seconds at a time on some Windows PCs with Intel graphics. On Intel graphics the window now redraws less often while it is being resized.
 - Stillpad now has one way of drawing on each system: OpenGL on Windows and Linux, Metal on Mac. If that can't start, it says so instead of trying another.
 - The Windows program is about half the size it was.
