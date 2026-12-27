@@ -3,6 +3,8 @@
 ## 0.7.0 (not released yet)
 
 - Spell check: misspelled words get a red squiggle. Turn it on in the stones menu, or press Shift+F7 to switch it on and off. It uses the dictionaries already on your computer, and nothing you type is sent anywhere. The word you are typing isn't marked until you finish it.
+- Right-click a marked word to pick the right spelling, or to add it to your dictionary. Added words are kept in Stillpad's own data folder.
+- The window is flat: the thin lines around its edge and along the top are gone.
 - Fixed Stillpad not starting on a Windows PC without Microsoft's Visual C++ files. They are now built in, so the portable copy really is one file that runs by itself.
 
 ## 0.6.0 (2026-12-22)

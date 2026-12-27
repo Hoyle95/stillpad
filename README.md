@@ -61,7 +61,7 @@ On Mac and Linux, Stillpad tells you when there's an update and opens the downlo
 - Opens where you left it, at the same size
 - Keeps each file's line endings
 - Find, with every match highlighted, and Go to line
-- Spell check, with a red squiggle under words that look wrong. It uses the dictionaries already on your computer, and nothing you type is sent anywhere
+- Spell check, with a red squiggle under words that look wrong. Right-click one for suggestions, or to add it to your dictionary. It uses the dictionaries already on your computer, and nothing you type is sent anywhere
 - Twelve themes, light and dark
 - No title bar and one small menu: just your text
 

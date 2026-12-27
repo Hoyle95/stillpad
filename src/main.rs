@@ -2761,6 +2761,37 @@ fn ours_at(_at: egui::Pos2) -> bool {
 }
 
 #[cfg(windows)]
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(window: isize, attribute: u32, value: *const u32, size: u32) -> i32;
+}
+
+#[cfg(windows)]
+const DWMWA_BORDER_COLOR: u32 = 34;
+#[cfg(windows)]
+const DWMWA_CAPTION_COLOR: u32 = 35;
+#[cfg(windows)]
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+#[cfg(windows)]
+fn flatten_edges(bar: Color32) {
+    unsafe extern "system" fn each(window: isize, color: isize) -> i32 {
+        unsafe {
+            if GetWindow(window, 4) == 0 {
+                DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE, 4);
+                DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &(color as u32), 4);
+            }
+        }
+        1
+    }
+    let color = u32::from_le_bytes([bar.r(), bar.g(), bar.b(), 0]);
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), each, color as isize) };
+}
+
+#[cfg(not(windows))]
+fn flatten_edges(_bar: Color32) {}
+
+#[cfg(windows)]
 fn set_all_window_icons() {
     unsafe extern "system" fn each(window: isize, _: isize) -> i32 {
         unsafe {
@@ -2826,6 +2857,8 @@ struct Win {
     place: (usize, usize, usize),
     editor_select: Option<(u64, usize, usize)>,
     held: Vec<egui::Event>,
+    edge: Option<(Color32, bool)>,
+    spell_menu: Option<SpellMenu>,
 }
 
 impl Win {
@@ -2880,6 +2913,8 @@ impl Win {
             place: (1, 1, 0),
             editor_select: None,
             held: Vec::new(),
+            edge: None,
+            spell_menu: None,
         }
     }
 }
@@ -4209,11 +4244,36 @@ impl Stillpad {
             self.speller = None;
             return;
         }
-        let speller = self.speller.get_or_insert_with(|| Speller::start(ctx, system_dictionary));
-        let (marks, missing) = speller.collect();
+        let speller = self.speller.get_or_insert_with(|| Speller::start(ctx, own_words().unwrap_or_default(), system_dictionary));
+        let (marks, missing, guesses) = speller.collect();
+        if let Some(found) = guesses {
+            for w in std::iter::once(&mut self.w).chain(&mut self.others) {
+                if w.spell_menu.as_ref().is_none_or(|m| m.word != found.word || m.guesses.is_some()) {
+                    continue;
+                }
+                if found.good {
+                    w.spell_menu = None;
+                } else if let Some(menu) = &mut w.spell_menu {
+                    menu.guesses = Some(found.list.clone());
+                    menu.opening = true;
+                }
+                self.repaint_all = true;
+            }
+        }
         self.repaint_all |= marks;
         if missing && std::mem::take(&mut self.spell_asked) {
             self.say(NO_DICTIONARY.to_owned());
+        }
+    }
+
+    fn add_to_dictionary(&mut self, word: &str, window: egui::ViewportId) {
+        let word = plain_word(word);
+        if let Err(e) = keep_own_word(&word) {
+            self.say(format!("Couldn't add {word} to the dictionary.\n\n{e}"));
+            return;
+        }
+        if let Some(speller) = &self.speller {
+            let _ = speller.ask.send((SpellAsk::Add(word), window));
         }
     }
 
@@ -5074,6 +5134,8 @@ impl Stillpad {
         let matches: &[(usize, usize)] = if find_open { &self.w.find_matches } else { &[] };
         let mut cursor_rect = None;
         let mut new_words = Vec::new();
+        let right_click = if !dialog && resp.secondary_clicked() { resp.interact_pointer_pos().or(ctx.input(|i| i.pointer.latest_pos())) } else { None };
+        let mut aimed_at = None;
         let typing = if focused && doc.undo.last.is_some() { Some((doc.view.cursor, doc.view.cursor)) } else { None };
         let composing = doc.view.ime.filter(|i| i.2 == doc.text.version()).map(|(a, b, _)| (a, b));
         let squiggle = if ctx.theme() == Theme::Dark { Color32::from_rgb(255, 99, 97) } else { Color32::from_rgb(209, 36, 47) };
@@ -5102,6 +5164,14 @@ impl Stillpad {
                 let cut_end = !ends_line && !spaced(b.end);
                 words_to_check(seg, cut_start, cut_end, |a, z| {
                     let busy = |r: Option<(usize, usize)>| r.is_some_and(|(from, to)| from <= b.start + z && to >= b.start + a);
+                    if let Some(pos) = right_click {
+                        each_span(g, char_of(seg, a), char_of(seg, z), 0.0, |rect| {
+                            let rect = rect.translate(origin.to_vec2());
+                            if rect.contains(pos) {
+                                aimed_at = Some((b.start + a, seg[a..z].to_owned(), rect.left_bottom() + Vec2::new(-6.0, 3.0)));
+                            }
+                        });
+                    }
                     if !busy(typing) && !busy(composing) && speller.wrong(&seg[a..z], &mut new_words) {
                         paint_squiggle(&painter, g, origin, char_of(seg, a), char_of(seg, z), squiggle);
                     }
@@ -5162,6 +5232,35 @@ impl Stillpad {
         }
         if let Some(speller) = &self.speller {
             speller.send(new_words, ctx.viewport_id());
+            if right_click.is_some() {
+                self.w.spell_menu = aimed_at.map(|(start, word, pos)| {
+                    let _ = speller.ask.send((SpellAsk::Suggest(word.clone()), ctx.viewport_id()));
+                    SpellMenu { doc: doc_id, version: doc.text.version(), start, word, pos, guesses: None, opening: false }
+                });
+            }
+        }
+        let mut add = None;
+        if self.w.spell_menu.as_ref().is_some_and(|m| m.doc == doc_id && (m.version != doc.text.version() || dialog || self.speller.is_none())) {
+            self.w.spell_menu = None;
+        }
+        if let Some(menu) = self.w.spell_menu.as_mut().filter(|m| m.doc == doc_id && m.guesses.is_some()) {
+            let popup = id.with("spelling");
+            let pick = spell_menu(&ctx, popup, ui.layer_id(), menu);
+            let (start, word) = (menu.start, menu.word.clone());
+            if pick.is_some() || !egui::Popup::is_id_open(&ctx, popup) {
+                egui::Popup::close_id(&ctx, popup);
+                self.w.spell_menu = None;
+                self.w.focus_editor = live;
+                ctx.request_repaint();
+            }
+            match pick {
+                Some(SpellPick::Replace(with)) if doc.text.get(start..start + word.len()) == Some(word.as_str()) => {
+                    doc.edit(start..start + word.len(), &with, EditKind::Other, now);
+                    doc.view.touched = now;
+                }
+                Some(SpellPick::Add) => add = Some(word),
+                _ => {}
+            }
         }
         let no_room = std::mem::take(&mut doc.no_room);
         if doc.text.version() != version {
@@ -5170,6 +5269,9 @@ impl Stillpad {
             if self.number_width(active, zero.x) != needed {
                 ctx.request_repaint();
             }
+        }
+        if let Some(word) = add {
+            self.add_to_dictionary(&word, ctx.viewport_id());
         }
         if no_room {
             self.say("There isn't enough free memory for that change, so it wasn't made. Your text is as it was. Close other programs or tabs, then try again.".to_owned());
@@ -5549,10 +5651,10 @@ impl Stillpad {
         if self.w.id == me {
             self.resize_edges(&ctx);
         }
-        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            let line = palette(ctx.theme()).outline;
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("outline")))
-                .rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+        let edge = (palette(ctx.theme()).bar, ctx.input(|i| i.viewport().focused.unwrap_or(true)));
+        if self.w.edge != Some(edge) {
+            self.w.edge = Some(edge);
+            flatten_edges(edge.0);
         }
     }
 
@@ -6477,7 +6579,41 @@ fn reveal_cursor(ui: &egui::Ui, lay: &Lay, text: &Text, view: &mut View, view_h:
     }
 }
 
-type Dictionary = Box<dyn Fn(&str) -> bool>;
+trait Spelling {
+    fn right(&self, word: &str) -> bool;
+    fn suggest(&self, word: &str) -> Vec<String>;
+}
+
+type Dictionary = Box<dyn Spelling>;
+
+const SUGGESTIONS: usize = 6;
+
+enum SpellAsk {
+    Check(Vec<String>),
+    Suggest(String),
+    Add(String),
+}
+
+struct Guesses {
+    word: String,
+    good: bool,
+    list: Vec<String>,
+}
+
+struct SpellMenu {
+    doc: u64,
+    version: u64,
+    start: usize,
+    word: String,
+    pos: egui::Pos2,
+    guesses: Option<Vec<String>>,
+    opening: bool,
+}
+
+enum SpellPick {
+    Replace(String),
+    Add,
+}
 
 const SPELL_CACHE: usize = 100_000;
 const LONGEST_WORD: usize = 60;
@@ -6493,34 +6629,49 @@ const NO_DICTIONARY: &str = if cfg!(windows) {
 struct SpellAnswers {
     words: Vec<(String, bool)>,
     missing: bool,
+    guesses: Option<Guesses>,
+    added: Vec<String>,
 }
 
 struct Speller {
     known: std::collections::HashMap<String, Option<bool>>,
-    ask: std::sync::mpsc::Sender<(Vec<String>, egui::ViewportId)>,
+    ask: std::sync::mpsc::Sender<(SpellAsk, egui::ViewportId)>,
     answers: Arc<std::sync::Mutex<SpellAnswers>>,
 }
 
 impl Speller {
-    fn start(ctx: &egui::Context, open: fn() -> Option<Dictionary>) -> Self {
-        let (ask, asked) = std::sync::mpsc::channel::<(Vec<String>, egui::ViewportId)>();
+    fn start(ctx: &egui::Context, mut own: std::collections::HashSet<String>, open: fn() -> Option<Dictionary>) -> Self {
+        let (ask, asked) = std::sync::mpsc::channel::<(SpellAsk, egui::ViewportId)>();
         let answers: Arc<std::sync::Mutex<SpellAnswers>> = Arc::default();
         let out = answers.clone();
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("spelling".to_owned()).spawn(move || {
             let dictionary = open();
-            while let Ok((words, window)) = asked.recv() {
+            while let Ok((ask, window)) = asked.recv() {
                 let mut found = SpellAnswers::default();
-                match &dictionary {
-                    Some(right) => found.words = words.into_iter().map(|w| {
-                        let good = spelled_right(&w, right);
+                match (&dictionary, ask) {
+                    (Some(d), SpellAsk::Check(words)) => found.words = words.into_iter().map(|w| {
+                        let good = spelled_right(&w, &own, d.as_ref());
                         (w, good)
                     }).collect(),
-                    None => found.missing = true,
+                    (Some(d), SpellAsk::Suggest(word)) => {
+                        let good = spelled_right(&word, &own, d.as_ref());
+                        let list = if good { Vec::new() } else { suggestions(&word, d.as_ref()) };
+                        found.guesses = Some(Guesses { word, good, list });
+                    }
+                    (Some(_), SpellAsk::Add(word)) => {
+                        own.insert(word.clone());
+                        found.added.push(word);
+                    }
+                    (None, _) => found.missing = true,
                 }
                 if let Ok(mut out) = out.lock() {
                     out.words.append(&mut found.words);
+                    out.added.append(&mut found.added);
                     out.missing |= found.missing;
+                    if found.guesses.is_some() {
+                        out.guesses = found.guesses;
+                    }
                 }
                 ctx.request_repaint_of(window);
                 if dictionary.is_none() {
@@ -6531,14 +6682,17 @@ impl Speller {
         Self { known: std::collections::HashMap::new(), ask, answers }
     }
 
-    fn collect(&mut self) -> (bool, bool) {
-        let Ok(mut answers) = self.answers.lock() else { return (false, false) };
-        let missing = std::mem::take(&mut answers.missing);
-        let words = std::mem::take(&mut answers.words);
+    fn collect(&mut self) -> (bool, bool, Option<Guesses>) {
+        let Ok(mut answers) = self.answers.lock() else { return (false, false, None) };
+        let SpellAnswers { words, missing, guesses, added } = std::mem::take(&mut *answers);
         drop(answers);
-        let marks = words.iter().any(|(_, good)| !good);
+        let marks = !added.is_empty() || words.iter().any(|(_, good)| !good);
         self.known.extend(words.into_iter().map(|(w, good)| (w, Some(good))));
-        (marks, missing)
+        for word in added {
+            let word = word.to_lowercase();
+            self.known.retain(|k, good| *good != Some(false) || !plain_word(k).to_lowercase().contains(&word));
+        }
+        (marks, missing, guesses)
     }
 
     fn wrong(&mut self, word: &str, new: &mut Vec<String>) -> bool {
@@ -6557,13 +6711,64 @@ impl Speller {
 
     fn send(&self, words: Vec<String>, window: egui::ViewportId) {
         if !words.is_empty() {
-            let _ = self.ask.send((words, window));
+            let _ = self.ask.send((SpellAsk::Check(words), window));
         }
     }
 }
 
-fn spelled_right(word: &str, right: &Dictionary) -> bool {
-    let word = word.replace('\u{2019}', "'");
+fn plain_word(word: &str) -> String {
+    word.replace('\u{2019}', "'")
+}
+
+fn own_words_path() -> PathBuf {
+    data_dir().join("dictionary")
+}
+
+fn own_words() -> std::io::Result<std::collections::HashSet<String>> {
+    match std::fs::read(own_words_path()) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e),
+    }
+}
+
+fn keep_own_word(word: &str) -> std::io::Result<()> {
+    let mut words = own_words()?;
+    if !words.insert(word.to_owned()) {
+        return Ok(());
+    }
+    let mut words: Vec<String> = words.into_iter().collect();
+    words.sort();
+    write_private(&own_words_path(), (words.join("\n") + "\n").as_bytes())
+}
+
+fn suggestions(word: &str, dictionary: &dyn Spelling) -> Vec<String> {
+    let curly = word.contains('\u{2019}');
+    let word = plain_word(word);
+    let mut list: Vec<String> = Vec::new();
+    for guess in dictionary.suggest(&word) {
+        let clean = !guess.is_empty() && guess != word && !guess.contains(['\n', '\r']);
+        if clean && !list.contains(&guess) {
+            list.push(guess);
+        }
+        if list.len() == SUGGESTIONS {
+            break;
+        }
+    }
+    if curly {
+        for guess in &mut list {
+            *guess = guess.replace('\'', "\u{2019}");
+        }
+    }
+    list
+}
+
+fn spelled_right(word: &str, own: &std::collections::HashSet<String>, dictionary: &dyn Spelling) -> bool {
+    let word = plain_word(word);
+    let mine = |w: &str| {
+        own.contains(w) || w.chars().next().is_some_and(|c| c.is_uppercase() && own.contains(&(c.to_lowercase().to_string() + &w[c.len_utf8()..])))
+    };
+    let right = |w: &str| mine(w) || dictionary.right(w);
     let one = |w: &str| right(w) || w.strip_suffix("'s").is_some_and(right);
     one(&word) || (word.contains('-') && word.split('-').all(|part| part.chars().nth(1).is_none() || one(part)))
 }
@@ -6663,25 +6868,69 @@ fn system_dictionary() -> Option<Dictionary> {
     if checkers.is_empty() {
         return None;
     }
-    Some(Box::new(move |word| {
-        let wide = HSTRING::from(word);
-        checkers.iter().any(|checker| {
+    Some(Box::new(WindowsSpelling(checkers)))
+}
+
+#[cfg(windows)]
+struct WindowsSpelling(Vec<windows::Win32::Globalization::ISpellChecker>);
+
+#[cfg(windows)]
+impl Spelling for WindowsSpelling {
+    fn right(&self, word: &str) -> bool {
+        let wide = windows::core::HSTRING::from(word);
+        self.0.iter().any(|checker| {
             let Ok(errors) = (unsafe { checker.Check(&wide) }) else { return true };
             let mut error = None;
             let _ = unsafe { errors.Next(&mut error) };
             error.is_none()
         })
-    }))
+    }
+
+    fn suggest(&self, word: &str) -> Vec<String> {
+        let wide = windows::core::HSTRING::from(word);
+        let mut out = Vec::new();
+        for checker in &self.0 {
+            let Ok(list) = (unsafe { checker.Suggest(&wide) }) else { continue };
+            for _ in 0..SUGGESTIONS {
+                let mut next = [windows::core::PWSTR::null()];
+                let mut got = 0;
+                let _ = unsafe { list.Next(&mut next, Some(&mut got)) };
+                if got == 0 || next[0].is_null() {
+                    break;
+                }
+                if let Ok(text) = unsafe { next[0].to_string() } {
+                    out.push(text);
+                }
+                unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(next[0].0 as *const _)) };
+            }
+        }
+        out
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn system_dictionary() -> Option<Dictionary> {
     use objc2_app_kit::NSSpellChecker;
-    use objc2_foundation::NSString;
-    let checker = objc2::rc::autoreleasepool(|_| NSSpellChecker::sharedSpellChecker());
-    Some(Box::new(move |word| {
-        objc2::rc::autoreleasepool(|_| checker.checkSpellingOfString_startingAt(&NSString::from_str(word), 0).length == 0)
-    }))
+    Some(Box::new(MacSpelling(objc2::rc::autoreleasepool(|_| NSSpellChecker::sharedSpellChecker()))))
+}
+
+#[cfg(target_os = "macos")]
+struct MacSpelling(objc2::rc::Retained<objc2_app_kit::NSSpellChecker>);
+
+#[cfg(target_os = "macos")]
+impl Spelling for MacSpelling {
+    fn right(&self, word: &str) -> bool {
+        objc2::rc::autoreleasepool(|_| self.0.checkSpellingOfString_startingAt(&objc2_foundation::NSString::from_str(word), 0).length == 0)
+    }
+
+    fn suggest(&self, word: &str) -> Vec<String> {
+        objc2::rc::autoreleasepool(|_| {
+            let text = objc2_foundation::NSString::from_str(word);
+            let all = objc2_foundation::NSRange::new(0, text.length());
+            let list = self.0.guessesForWordRange_inString_language_inSpellDocumentWithTag(all, &text, None, 0);
+            list.map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default()
+        })
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -6694,7 +6943,20 @@ fn system_dictionary() -> Option<Dictionary> {
     folders.extend(["/usr/share/hunspell", "/usr/local/share/hunspell", "/usr/share/myspell", "/usr/share/myspell/dicts"].map(PathBuf::from));
     let (aff, dic) = find_dictionary(&folders, &locale)?;
     let dictionary = spellbook::Dictionary::new(&read_dictionary(&aff)?, &read_dictionary(&dic)?).ok()?;
-    Some(Box::new(move |word| dictionary.check(word)))
+    Some(Box::new(dictionary))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+impl Spelling for spellbook::Dictionary {
+    fn right(&self, word: &str) -> bool {
+        self.check(word)
+    }
+
+    fn suggest(&self, word: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        spellbook::Dictionary::suggest(self, word, &mut out);
+        out
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -6722,6 +6984,34 @@ fn find_dictionary(folders: &[PathBuf], locale: &str) -> Option<(PathBuf, PathBu
 fn read_dictionary(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     Some(String::from_utf8(bytes).unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect()))
+}
+
+fn spell_menu(ctx: &egui::Context, id: egui::Id, layer: egui::LayerId, menu: &mut SpellMenu) -> Option<SpellPick> {
+    let open = std::mem::take(&mut menu.opening).then_some(egui::SetOpenCommand::Bool(true));
+    let mut pick = None;
+    egui::Popup::new(id, ctx.clone(), menu.pos, layer)
+        .kind(egui::PopupKind::Menu)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .open_memory(open)
+        .show(|ui| {
+            ui.set_width(180.0);
+            let guesses = menu.guesses.as_deref().unwrap_or_default();
+            for guess in guesses {
+                if menu_item(ui, guess, "").clicked() {
+                    pick = Some(SpellPick::Replace(guess.clone()));
+                }
+            }
+            if guesses.is_empty() {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("  No suggestions").size(13.0).weak());
+                ui.add_space(4.0);
+            }
+            ui.separator();
+            if menu_item(ui, "Add to dictionary", "").clicked() {
+                pick = Some(SpellPick::Add);
+            }
+        });
+    pick
 }
 
 fn paint_squiggle(painter: &egui::Painter, g: &egui::Galley, origin: egui::Pos2, a: usize, z: usize, color: Color32) {
@@ -11315,6 +11605,111 @@ mod tests {
         out
     }
 
+    struct Fake;
+
+    impl Spelling for Fake {
+        fn right(&self, word: &str) -> bool {
+            !word.to_lowercase().starts_with("wrn")
+        }
+
+        fn suggest(&self, word: &str) -> Vec<String> {
+            if word == "wrnone" { Vec::new() } else { vec![word.to_owned(), "wrong".to_owned(), "wrong".to_owned(), "wring".to_owned()] }
+        }
+    }
+
+    fn spell_app(text: &str) -> (Stillpad, Screen) {
+        let mut app = app(Vec::new(), true);
+        app.docs[0].text = text.into();
+        let mut screen = Screen::new(&mut app);
+        app.settings.spell_check = true;
+        app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || Some(Box::new(Fake))));
+        screen.settle(&mut app);
+        (app, screen)
+    }
+
+    fn right_click(screen: &mut Screen, app: &mut Stillpad, x: f32, y: f32) -> bool {
+        let pos = egui::pos2(x, y);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        screen.show(app, vec![egui::Event::PointerMoved(pos)], Modifiers::NONE);
+        screen.show(app, vec![button(true)], Modifiers::NONE);
+        screen.show(app, vec![button(false)], Modifiers::NONE);
+        for _ in 0..30 {
+            screen.show(app, Vec::new(), Modifiers::NONE);
+            if egui::Popup::is_any_open(&screen.ctx) {
+                screen.settle(app);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn right_click_on_a_wrong_word_offers_fixes() {
+        sandbox("spell-fix");
+        let (mut app, mut screen) = spell_app("wrnog right");
+        assert!(squiggles_reach(&mut screen, &mut app, 1));
+        assert!(!right_click(&mut screen, &mut app, 95.0, 60.0), "a menu for a word that's right");
+        assert!(!right_click(&mut screen, &mut app, 600.0, 60.0), "a menu beside the text");
+        assert!(right_click(&mut screen, &mut app, 30.0, 60.0));
+        assert_eq!(app.w.spell_menu.as_ref().unwrap().guesses.as_deref(), Some(&["wrong".to_owned(), "wring".to_owned()][..]));
+        let menu = app.w.spell_menu.as_ref().unwrap().pos;
+        screen.click(&mut app, menu.x + 40.0, menu.y + 22.0);
+        screen.settle(&mut app);
+        assert_eq!(app.docs[0].text, "wrong right");
+        assert!(app.docs[0].dirty() && app.w.spell_menu.is_none() && !egui::Popup::is_any_open(&screen.ctx));
+        screen.press(&mut app, command(), Key::Z);
+        assert_eq!(app.docs[0].text, "wrnog right", "undo should bring the word back");
+        assert!(right_click(&mut screen, &mut app, 30.0, 60.0));
+        screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        assert!(app.w.spell_menu.is_none());
+        assert_eq!(app.docs[0].text, "wrnog right");
+        assert!(right_click(&mut screen, &mut app, 30.0, 60.0));
+        screen.click(&mut app, 600.0, 400.0);
+        screen.settle(&mut app);
+        assert!(app.w.spell_menu.is_none());
+        screen.show(&mut app, vec![egui::Event::Text("!".into())], Modifiers::NONE);
+        assert_eq!(app.docs[0].text, "wrnog right!", "typing should carry on after the menu closes");
+    }
+
+    #[test]
+    fn a_right_click_waits_for_a_slow_dictionary() {
+        sandbox("spell-slow");
+        let (mut app, mut screen) = spell_app("wrnog right");
+        app.speller = Some(Speller::start(&screen.ctx, Default::default(), || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Some(Box::new(Fake))
+        }));
+        assert!(!right_click(&mut screen, &mut app, 30.0, 60.0), "the dictionary isn't open yet");
+        for _ in 0..100 {
+            screen.show(&mut app, Vec::new(), Modifiers::NONE);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(egui::Popup::is_any_open(&screen.ctx), "the menu never came");
+    }
+
+    #[test]
+    fn a_word_added_to_the_dictionary_stays_added() {
+        sandbox("spell-add");
+        let (mut app, mut screen) = spell_app("wrnone Wrnone wrnone\u{2019}s wrnog");
+        assert!(squiggles_reach(&mut screen, &mut app, 4));
+        assert!(right_click(&mut screen, &mut app, 30.0, 60.0));
+        assert_eq!(app.w.spell_menu.as_ref().unwrap().guesses.as_deref(), Some(&[][..]));
+        let menu = app.w.spell_menu.as_ref().unwrap().pos;
+        let mut y = menu.y + 12.0;
+        while app.w.spell_menu.is_some() && y < menu.y + 90.0 {
+            screen.click(&mut app, menu.x + 40.0, y);
+            y += 6.0;
+        }
+        assert!(squiggles_reach(&mut screen, &mut app, 1), "only the other word should still be marked");
+        assert_eq!(std::fs::read_to_string(own_words_path()).unwrap(), "wrnone\n");
+        assert_eq!(app.docs[0].text, "wrnone Wrnone wrnone\u{2019}s wrnog");
+        app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || Some(Box::new(Fake))));
+        assert!(squiggles_reach(&mut screen, &mut app, 1), "the added word was forgotten");
+        keep_own_word("another").unwrap();
+        assert_eq!(std::fs::read_to_string(own_words_path()).unwrap(), "another\nwrnone\n");
+    }
+
     fn squiggles(screen: &mut Screen, app: &mut Stillpad) -> usize {
         screen.time += 0.1;
         let mut raw = window_state(true, false);
@@ -11383,7 +11778,7 @@ mod tests {
         let mut screen = Screen::new(&mut app);
         assert_eq!(squiggles(&mut screen, &mut app), 0, "squiggles with spell check off");
         app.settings.spell_check = true;
-        app.speller = Some(Speller::start(&screen.ctx, || Some(Box::new(|w| !w.starts_with("wrn")))));
+        app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || Some(Box::new(Fake))));
         assert!(squiggles_reach(&mut screen, &mut app, 2), "both wrong words should be marked");
         screen.click(&mut app, 500.0, 300.0);
         screen.show(&mut app, vec![egui::Event::Text(" wrnx".into())], Modifiers::NONE);
@@ -11406,7 +11801,7 @@ mod tests {
         app.settings.spell_check = true;
         for asked in [false, true] {
             app.spell_asked = asked;
-            app.speller = Some(Speller::start(&screen.ctx, || None));
+            app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || None));
             for _ in 0..30 {
                 screen.show(&mut app, Vec::new(), Modifiers::NONE);
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -11419,11 +11814,11 @@ mod tests {
     fn turning_spell_check_on_and_off_again_and_again_is_safe() {
         let ctx = egui::Context::default();
         for round in 0..40 {
-            let mut speller = Speller::start(&ctx, system_dictionary);
+            let mut speller = Speller::start(&ctx, Default::default(), system_dictionary);
             speller.send(vec!["hello".to_owned(), "wrold".to_owned()], egui::ViewportId::ROOT);
             let mut answered = false;
             for _ in 0..500 {
-                let (marks, missing) = speller.collect();
+                let (marks, missing, _) = speller.collect();
                 if marks || missing {
                     answered = true;
                     break;
@@ -11443,7 +11838,7 @@ mod tests {
                 scope.spawn(move || {
                     let ctx = egui::Context::default();
                     for round in 0..60u64 {
-                        let speller = Speller::start(&ctx, system_dictionary);
+                        let speller = Speller::start(&ctx, Default::default(), system_dictionary);
                         speller.send(vec!["hello".to_owned(), "wrold".to_owned()], egui::ViewportId::ROOT);
                         std::thread::sleep(std::time::Duration::from_micros((lane * 977 + round * 613) % 9000));
                     }
@@ -11456,6 +11851,9 @@ mod tests {
     #[test]
     fn the_windows_dictionary_knows_right_from_wrong() {
         let Some(right) = system_dictionary() else { return };
+        let spelled_right = |w: &str, d: &Dictionary| spelled_right(w, &Default::default(), d.as_ref());
+        assert!(suggestions("wrold", right.as_ref()).contains(&"world".to_owned()));
+        assert!(suggestions("dosn\u{2019}t", right.as_ref()).contains(&"doesn\u{2019}t".to_owned()));
         for word in ["hello", "Hello", "don\u{2019}t", "Matt's", "well-known"] {
             assert!(spelled_right(word, &right), "{word}");
         }
