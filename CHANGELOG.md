@@ -5,6 +5,9 @@
 - Spell check: misspelled words get a red squiggle. It's on by default: press Shift+F7, or use the stones menu, to switch it off and on. It uses the dictionaries already on your computer, and nothing you type is sent anywhere. The word you are typing isn't marked until you finish it.
 - Spelling follows your computer's languages. To choose for yourself, tick one or more under "Spelling" in the stones menu. "Get more languages…" shows you where to add one, and it appears in the list without restarting. Words in an alphabet that none of them use aren't marked.
 - Right-click a marked word to pick the right spelling, or to add it to your dictionary. Added words are kept in Stillpad's own data folder.
+- Right-click the text for Cut, Copy and Paste. With something highlighted, there's Find too.
+- Find works across more than one line. Its box grows with what you put in it, and Ctrl+Enter adds a line. Drag its left side, top or corner to choose a size, or double-click there to let it size itself again.
+- With line numbers and line wrap on, a thin line joins each number to the rest of its wrapped line.
 - The window is flat: the thin lines around its edge and along the top are gone.
 - The same small gap everywhere: around the highlight behind the stones, above the tabs, and between sides next to each other. The tabs are a little taller and start further left.
 - Fixed an empty window that could open if a tab was closed at the same moment as it was dragged out.

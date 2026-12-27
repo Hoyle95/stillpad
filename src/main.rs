@@ -37,6 +37,11 @@ const STATUS_HEIGHT: f32 = 26.0;
 const TAB_WHEEL_STEP: f32 = 40.0;
 const FLOAT_GAP: f32 = 20.0;
 const FLOAT_ROW: f32 = 28.0;
+const FLOAT_EDGE: f32 = 6.0;
+const WRAP_END: f32 = 3.0;
+const FIND_WIDTH: f32 = 200.0;
+const FIND_NARROW: f32 = 100.0;
+const FIND_LONGEST: usize = 10_000;
 const FILE_CHECK: f64 = 1.0;
 const PLACE_DELAY: f64 = 1.0;
 const PLACE_RETRY: f64 = 30.0;
@@ -1429,6 +1434,11 @@ impl Doc {
         self.path.is_none() && self.text.is_empty()
     }
 
+    fn findable(&self) -> Option<&str> {
+        let (start, end) = self.view.range();
+        (end > start && end - start <= FIND_LONGEST).then(|| &self.text[start..end])
+    }
+
     fn check_gone(&mut self) {
         let Some(p) = self.path.clone() else { return };
         if self.stamp.is_none() && !self.gone {
@@ -2428,6 +2438,7 @@ impl Stillpad {
         }
         if !self.w.shown.is_split() {
             self.w.float_shift = Vec2::ZERO;
+            self.w.float_room = ui.max_rect().size();
             self.editor(ui, self.active, true);
             return;
         }
@@ -2463,6 +2474,7 @@ impl Stillpad {
                 pressed = Some(doc);
             }
             if live {
+                self.w.float_room = body.size();
                 let shift = area.max - rect.max;
                 self.w.float_shift = Vec2::new(shift.x.min((area.width() - FLOAT_WIDE).max(0.0)), shift.y);
             }
@@ -2825,6 +2837,9 @@ struct Win {
     bar: egui::Rect,
     pace: Pace,
     float_shift: Vec2,
+    float_room: Vec2,
+    find_size: [Option<f32>; 2],
+    find_grab: Vec2,
     focused_at: u64,
     press: Option<u64>,
     dragging: Option<(u64, bool)>,
@@ -2861,7 +2876,7 @@ struct Win {
     editor_select: Option<(u64, usize, usize)>,
     held: Vec<egui::Event>,
     edge: Option<(Color32, bool)>,
-    spell_menu: Option<SpellMenu>,
+    text_menu: Option<TextMenu>,
 }
 
 impl Win {
@@ -2882,6 +2897,9 @@ impl Win {
             bar: egui::Rect::ZERO,
             pace: Pace { size: Vec2::ZERO, drawn: std::time::Instant::now(), resized: None },
             float_shift: Vec2::ZERO,
+            float_room: Vec2::ZERO,
+            find_size: [None; 2],
+            find_grab: Vec2::ZERO,
             focused_at: 0,
             press: None,
             dragging: None,
@@ -2918,7 +2936,7 @@ impl Win {
             editor_select: None,
             held: Vec::new(),
             edge: None,
-            spell_menu: None,
+            text_menu: None,
         }
     }
 }
@@ -3812,13 +3830,9 @@ impl Stillpad {
 
     fn open_find(&mut self) {
         let doc = &self.docs[self.active];
-        let (start, end) = doc.view.range();
-        self.w.find_anchor = start;
-        if end > start && end - start <= 1000 {
-            let picked = &doc.text[start..end];
-            if !picked.contains('\n') {
-                self.w.find_text = picked.to_owned();
-            }
+        self.w.find_anchor = doc.view.range().0;
+        if let Some(picked) = doc.findable() {
+            self.w.find_text = picked.to_owned();
         }
         self.w.find_last = (u64::MAX, String::new());
         self.w.goto_open = false;
@@ -3914,15 +3928,23 @@ impl Stillpad {
         let focus = std::mem::take(&mut self.w.find_focus);
         let bottom = self.float_bottom();
         let shift = self.w.float_shift;
+        let room = self.w.float_room - Vec2::splat(FLOAT_GAP * 2.0);
+        let size = &mut self.w.find_size;
+        let grab = &mut self.w.find_grab;
+        let chosen = *size;
+        let field = std::cell::Cell::new(Vec2::ZERO);
+        let mut let_go = false;
+        let corner = ctx.content_rect().max - shift - Vec2::new(FLOAT_GAP, bottom);
         let text = &mut self.w.find_text;
         let field_focused = ctx.memory(|m| m.has_focus(field_id));
         float_box(ctx, "find-bar", bottom, shift, &p, |ui| {
-            let resp = ui.add(box_field(ui, text, field_id, 200.0, &p, field_focused).hint_text("Find"));
+            let resp = find_field(ui, text, field_id, room, chosen, &count, &p, field_focused);
+            field.set(resp.rect.size());
             if focus {
                 resp.request_focus();
                 ui.ctx().request_repaint();
             }
-            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            let enter = ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.command);
             if enter && (resp.lost_focus() || resp.has_focus()) {
                 step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
                 resp.request_focus();
@@ -3957,7 +3979,54 @@ impl Stillpad {
             if shut.clicked() {
                 close = true;
             }
+        }, |ui, rect| {
+            let around = rect.size();
+            let field = field.get();
+            let top = rect.with_max_y(rect.top() + FLOAT_EDGE);
+            let left = rect.with_max_x(rect.left() + FLOAT_EDGE);
+            let both = egui::Rect::from_min_size(rect.min, Vec2::splat(FLOAT_EDGE * 2.0));
+            for (name, grip, wide, tall, icon) in [
+                ("left", left, true, false, egui::CursorIcon::ResizeHorizontal),
+                ("top", top, false, true, egui::CursorIcon::ResizeVertical),
+                ("corner", both, true, true, egui::CursorIcon::ResizeNwSe),
+            ] {
+                let resp = ui.interact(grip, egui::Id::unique(("find-edge", name)), Sense::click_and_drag()).on_hover_and_drag_cursor(icon);
+                if resp.hovered() || resp.dragged() {
+                    let line = Stroke::new(2.0, p.accent);
+                    if wide {
+                        ui.painter().line_segment([rect.left_top() + Vec2::new(1.0, 10.0), rect.left_bottom() + Vec2::new(1.0, -10.0)], line);
+                    }
+                    if tall {
+                        ui.painter().line_segment([rect.left_top() + Vec2::new(10.0, 1.0), rect.right_top() + Vec2::new(-10.0, 1.0)], line);
+                    }
+                }
+                if resp.drag_started() {
+                    *grab = ui.input(|i| i.pointer.press_origin()).map_or(Vec2::ZERO, |at| at - (corner - around));
+                }
+                if let Some(at) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+                    let wanted = field + (corner - (at - *grab)) - around;
+                    if wide {
+                        size[0] = Some(wanted.x.max(FIND_NARROW).min((room.x - (around.x - field.x)).max(FIND_NARROW)));
+                    }
+                    if tall {
+                        size[1] = Some(wanted.y.max(FLOAT_ROW - 2.0).min((room.y - (around.y - field.y)).max(FLOAT_ROW - 2.0)));
+                    }
+                    ui.ctx().request_repaint();
+                }
+                if resp.double_clicked() {
+                    if wide {
+                        size[0] = None;
+                    }
+                    if tall {
+                        size[1] = None;
+                    }
+                }
+                let_go |= resp.drag_stopped() || resp.clicked();
+            }
         });
+        if let_go {
+            self.w.find_focus = true;
+        }
         if case_clicked {
             self.settings.match_case = !self.settings.match_case;
             self.w.find_last = (u64::MAX, String::new());
@@ -4058,7 +4127,7 @@ impl Stillpad {
             if shut.clicked() {
                 close = true;
             }
-        });
+        }, |_, _| {});
         if go {
             self.go_to_line();
         } else if close {
@@ -4297,6 +4366,11 @@ impl Stillpad {
     }
 
     fn update_speller(&mut self, ctx: &egui::Context) {
+        for w in std::iter::once(&mut self.w).chain(&mut self.others) {
+            if w.text_menu.as_ref().is_some_and(|m| !w.panes.iter().any(|p| p.active == m.doc)) {
+                w.text_menu = None;
+            }
+        }
         if !self.settings.spell_check {
             self.speller = None;
             self.newer_speller = None;
@@ -4310,20 +4384,15 @@ impl Stillpad {
             self.speller = Some(self.new_speller(ctx));
         }
         let Some(speller) = &mut self.speller else { return };
-        for w in std::iter::once(&mut self.w).chain(&mut self.others) {
-            if w.spell_menu.as_ref().is_some_and(|m| !w.panes.iter().any(|p| p.active == m.doc)) {
-                w.spell_menu = None;
-            }
-        }
         let (marks, missing, guesses) = speller.collect();
         if let Some(found) = guesses {
             for w in std::iter::once(&mut self.w).chain(&mut self.others) {
-                if w.spell_menu.as_ref().is_none_or(|m| m.word != found.word || m.guesses.is_some()) {
+                let Some(menu) = w.text_menu.as_mut().filter(|m| m.guesses.is_none() && m.word.as_ref().is_some_and(|(_, word)| *word == found.word)) else {
                     continue;
-                }
+                };
                 if found.good {
-                    w.spell_menu = None;
-                } else if let Some(menu) = &mut w.spell_menu {
+                    menu.without_word();
+                } else {
                     menu.guesses = Some(found.list.clone());
                     menu.opening = true;
                 }
@@ -5079,7 +5148,7 @@ impl Stillpad {
         let version = doc.text.version();
         let origin_x = text_rect.left() + pad_left;
 
-        let pressed = on_number.is_some() || (!dialog && resp.hovered() && ctx.input(|i| i.pointer.primary_pressed()));
+        let pressed = on_number.is_some() || (!dialog && resp.hovered() && ctx.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed()));
         if let Some(pos) = on_number {
             let (at, _) = byte_at(&doc.text, &shown, Vec2::new(0.0, pos.y - text_rect.top()));
             doc.drop_preedit();
@@ -5114,6 +5183,17 @@ impl Stillpad {
                     doc.drop_preedit();
                     doc.view.put(at, shift);
                     doc.view.next_row = next_row;
+                    ctx.memory_mut(|m| {
+                        m.request_focus(id);
+                        m.interrupt_ime();
+                    });
+                } else if resp.secondary_clicked() {
+                    let (a, b) = doc.view.range();
+                    doc.drop_preedit();
+                    if a == b || at < a || at > b {
+                        doc.view.put(at, false);
+                        doc.view.next_row = next_row;
+                    }
                     ctx.memory_mut(|m| {
                         m.request_focus(id);
                         m.interrupt_ime();
@@ -5306,6 +5386,17 @@ impl Stillpad {
                     }
                 }
             }
+            if line_numbers {
+                let x = gutter.right() - NUMBER_RIGHT - lay.char_w / 2.0;
+                if let Some((from, to)) = wrapped_rows(g, doc.text.first_in_line(*b), ends_line) {
+                    let line = Stroke::new(1.0, number_color);
+                    let (from, to) = (egui::pos2(x, origin.y + from), egui::pos2(x, origin.y + to));
+                    numbers.line_segment([from, to], line);
+                    if ends_line {
+                        numbers.line_segment([to, egui::pos2(gutter.right() - WRAP_END, to.y)], line);
+                    }
+                }
+            }
             if line_numbers && doc.text.first_in_line(*b) {
                 numbers.text(
                     egui::pos2(gutter.right() - NUMBER_RIGHT, origin.y + lay.line_h / 2.0),
@@ -5338,33 +5429,59 @@ impl Stillpad {
         }
         if let Some(speller) = &self.speller {
             speller.send(new_words, ctx.viewport_id());
-            if right_click.is_some() {
-                self.w.spell_menu = aimed_at.map(|(start, word, pos)| {
-                    let _ = speller.ask.send((SpellAsk::Suggest(word.clone()), ctx.viewport_id()));
-                    SpellMenu { doc: doc_id, version: doc.text.version(), start, word, pos, guesses: None, opening: false }
-                });
+        }
+        let clock = self.started.elapsed().as_secs_f64();
+        if let Some(pos) = right_click {
+            let word = aimed_at.filter(|(_, word, _)| self.speller.as_ref().is_some_and(|s| s.known.get(word) != Some(&Some(true))));
+            let mut menu = TextMenu { doc: doc_id, version: doc.text.version(), pos, word: None, guesses: None, asked: clock, opening: true };
+            if let (Some((start, word, under)), Some(speller)) = (word, &self.speller) {
+                let _ = speller.ask.send((SpellAsk::Suggest(word.clone()), ctx.viewport_id()));
+                menu = TextMenu { pos: under, word: Some((start, word)), opening: false, ..menu };
             }
+            self.w.text_menu = Some(menu);
+            ctx.request_repaint();
         }
         let mut add = None;
-        if self.w.spell_menu.as_ref().is_some_and(|m| m.doc == doc_id && (m.version != doc.text.version() || dialog || self.speller.is_none())) {
-            self.w.spell_menu = None;
+        let mut find = false;
+        if self.w.text_menu.as_ref().is_some_and(|m| m.doc == doc_id && (m.version != doc.text.version() || dialog || (self.speller.is_none() && m.word.is_some()))) {
+            self.w.text_menu = None;
         }
-        if let Some(menu) = self.w.spell_menu.as_mut().filter(|m| m.doc == doc_id && m.guesses.is_some()) {
+        if let Some(menu) = self.w.text_menu.as_mut().filter(|m| m.doc == doc_id && !m.ready()) {
+            let left = menu.asked + GUESS_WAIT - clock;
+            if left <= 0.0 {
+                menu.without_word();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+            }
+        }
+        if let Some(menu) = self.w.text_menu.as_mut().filter(|m| m.doc == doc_id && m.ready() && right_click.is_none()) {
             let popup = id.with("spelling");
-            let pick = spell_menu(&ctx, popup, ui.layer_id(), menu);
-            let (start, word) = (menu.start, menu.word.clone());
+            let (from, to) = doc.view.range();
+            let findable = doc.findable().is_some();
+            let pick = text_menu(&ctx, popup, ui.layer_id(), menu, from < to, findable);
+            let word = menu.word.clone();
             if pick.is_some() || !egui::Popup::is_id_open(&ctx, popup) {
                 egui::Popup::close_id(&ctx, popup);
-                self.w.spell_menu = None;
+                self.w.text_menu = None;
                 self.w.focus_editor = live;
                 ctx.request_repaint();
             }
-            match pick {
-                Some(SpellPick::Replace(with)) if doc.text.get(start..start + word.len()) == Some(word.as_str()) => {
+            if pick.is_some() && !matches!(pick, Some(TextPick::Find)) {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+            match (pick, word) {
+                (Some(TextPick::Replace(with)), Some((start, word))) if doc.text.get(start..start + word.len()) == Some(word.as_str()) => {
                     doc.edit(start..start + word.len(), &with, EditKind::Other, now);
                     doc.view.touched = now;
                 }
-                Some(SpellPick::Add) => add = Some(word),
+                (Some(TextPick::Add), Some((_, word))) => add = Some(word),
+                (Some(TextPick::Cut), _) => {
+                    editor_event(ui, &lay, doc, &egui::Event::Cut, now, tab_size, view_h);
+                    doc.view.touched = now;
+                }
+                (Some(TextPick::Copy), _) => editor_event(ui, &lay, doc, &egui::Event::Copy, now, tab_size, view_h),
+                (Some(TextPick::Find), _) => find = true,
+                (Some(TextPick::Paste), _) => ctx.send_viewport_cmd(ViewportCommand::RequestPaste),
                 _ => {}
             }
         }
@@ -5375,6 +5492,11 @@ impl Stillpad {
             if self.number_width(active, zero.x) != needed {
                 ctx.request_repaint();
             }
+        }
+        if find {
+            self.active = active;
+            self.open_find();
+            self.w.focus_editor = false;
         }
         if let Some(word) = add {
             self.add_to_dictionary(&word, ctx.viewport_id());
@@ -6752,23 +6874,40 @@ struct Guesses {
     list: Vec<String>,
 }
 
-struct SpellMenu {
+struct TextMenu {
     doc: u64,
     version: u64,
-    start: usize,
-    word: String,
     pos: egui::Pos2,
+    word: Option<(usize, String)>,
     guesses: Option<Vec<String>>,
+    asked: f64,
     opening: bool,
 }
 
-enum SpellPick {
+impl TextMenu {
+    fn without_word(&mut self) {
+        self.word = None;
+        self.guesses = None;
+        self.opening = true;
+    }
+
+    fn ready(&self) -> bool {
+        self.word.is_none() || self.guesses.is_some()
+    }
+}
+
+enum TextPick {
+    Cut,
+    Copy,
+    Paste,
+    Find,
     Replace(String),
     Add,
 }
 
 const SPELL_CACHE: usize = 100_000;
 const LONGEST_WORD: usize = 60;
+const GUESS_WAIT: f64 = if cfg!(test) { 30.0 } else { 0.5 };
 const LANGUAGES_HEIGHT: f32 = 108.0;
 const WORDS_WAITING: usize = 4000;
 const MORE_LANGUAGES: &str = if cfg!(windows) {
@@ -7340,7 +7479,7 @@ fn language_picker(ui: &mut egui::Ui, open: &mut bool, chosen: &mut Vec<String>,
             chosen.clear();
             changed = true;
         }
-        ui.spacing_mut().scroll = egui::style::ScrollStyle { bar_width: 6.0, bar_inner_margin: 4.0, bar_outer_margin: 0.0, handle_min_length: 24.0, foreground_color: true, ..egui::style::ScrollStyle::solid() };
+        solid_scroll(ui);
         egui::ScrollArea::vertical().id_salt("languages").max_height(LANGUAGES_HEIGHT).min_scrolled_height(LANGUAGES_HEIGHT).show(ui, |ui| {
             ui.set_width(ui.available_width());
             for (tag, name) in languages {
@@ -7360,7 +7499,7 @@ fn language_picker(ui: &mut egui::Ui, open: &mut bool, chosen: &mut Vec<String>,
     changed
 }
 
-fn spell_menu(ctx: &egui::Context, id: egui::Id, layer: egui::LayerId, menu: &mut SpellMenu) -> Option<SpellPick> {
+fn text_menu(ctx: &egui::Context, id: egui::Id, layer: egui::LayerId, menu: &mut TextMenu, selected: bool, findable: bool) -> Option<TextPick> {
     let open = std::mem::take(&mut menu.opening).then_some(egui::SetOpenCommand::Bool(true));
     let mut pick = None;
     egui::Popup::new(id, ctx.clone(), menu.pos, layer)
@@ -7369,20 +7508,33 @@ fn spell_menu(ctx: &egui::Context, id: egui::Id, layer: egui::LayerId, menu: &mu
         .open_memory(open)
         .show(|ui| {
             ui.set_width(180.0);
-            let guesses = menu.guesses.as_deref().unwrap_or_default();
-            for guess in guesses {
-                if menu_item(ui, guess, "").clicked() {
-                    pick = Some(SpellPick::Replace(guess.clone()));
+            if let Some(guesses) = &menu.guesses {
+                for guess in guesses {
+                    if menu_item(ui, guess, "").clicked() {
+                        pick = Some(TextPick::Replace(guess.clone()));
+                    }
+                }
+                if guesses.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("  No suggestions").size(13.0).weak());
+                    ui.add_space(4.0);
+                }
+                if menu_item(ui, "Add to dictionary", "").clicked() {
+                    pick = Some(TextPick::Add);
+                }
+                ui.separator();
+            }
+            let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+            for (on, label, letter, choice) in [(selected, "Cut", "X", TextPick::Cut), (selected, "Copy", "C", TextPick::Copy), (true, "Paste", "V", TextPick::Paste)] {
+                if ui.add_enabled_ui(on, |ui| menu_item(ui, label, &format!("{key}+{letter}"))).inner.clicked() {
+                    pick = Some(choice);
                 }
             }
-            if guesses.is_empty() {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("  No suggestions").size(13.0).weak());
-                ui.add_space(4.0);
-            }
-            ui.separator();
-            if menu_item(ui, "Add to dictionary", "").clicked() {
-                pick = Some(SpellPick::Add);
+            if findable {
+                ui.separator();
+                if menu_item(ui, "Find\u{2026}", &format!("{key}+F")).clicked() {
+                    pick = Some(TextPick::Find);
+                }
             }
         });
     pick
@@ -7413,6 +7565,13 @@ fn paint_span(painter: &egui::Painter, g: &egui::Galley, origin: egui::Pos2, a: 
     each_span(g, a, z, tail, |rect| {
         painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, color);
     });
+}
+
+fn wrapped_rows(g: &egui::Galley, starts_line: bool, ends_line: bool) -> Option<(f32, f32)> {
+    let (first, last) = (g.rows.first()?, g.rows.last()?);
+    let from = if starts_line { first.max_y() + 1.0 } else { first.min_y() };
+    let to = if ends_line { (last.min_y() + last.max_y()) / 2.0 } else { last.max_y() };
+    (from < to).then_some((from, to))
 }
 
 fn each_span(g: &egui::Galley, a: usize, z: usize, tail: f32, mut each: impl FnMut(egui::Rect)) {
@@ -7841,23 +8000,24 @@ fn draw_arrow(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
     painter.line_segment([c + Vec2::new(r * 0.2, r * 0.8), c + Vec2::new(r, 0.0)], s);
 }
 
-fn float_box(ctx: &egui::Context, id: &str, bottom: f32, shift: Vec2, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
+fn float_box(ctx: &egui::Context, id: &str, bottom: f32, shift: Vec2, p: &Palette, add: impl FnOnce(&mut egui::Ui), edges: impl FnOnce(&mut egui::Ui, egui::Rect)) {
     egui::Area::new(egui::Id::unique(id))
         .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-FLOAT_GAP, -bottom) - shift)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            egui::Frame::NONE
+            let shown = egui::Frame::NONE
                 .fill(p.bar)
                 .stroke(Stroke::new(1.0, p.outline))
                 .corner_radius(10.0)
                 .inner_margin(egui::Margin::same(6))
                 .shadow(egui::epaint::Shadow { offset: [0, 0], blur: 12, spread: 0, color: Color32::from_black_alpha(40) })
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
                         add(ui);
                     });
                 });
+            edges(ui, shown.response.rect);
         });
 }
 
@@ -7884,6 +8044,52 @@ fn select_all_in(ctx: &egui::Context, field: egui::Id, text: &str) {
     let ends = [0, text.chars().count()].map(egui::text::CCursor::new);
     state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(ends[0], ends[1])));
     state.store(ctx, field);
+}
+
+fn find_field(ui: &mut egui::Ui, text: &mut String, id: egui::Id, room: Vec2, size: [Option<f32>; 2], count: &str, p: &Palette, focused: bool) -> egui::Response {
+    let font = FontId::proportional(14.0);
+    let row = ui.painter().layout_no_wrap("Ag".to_owned(), font.clone(), p.text).size().y;
+    let above = ((FLOAT_ROW - 2.0 - row) / 2.0).floor().max(0.0) as i8;
+    let below = (FLOAT_ROW - 2.0 - row - above as f32).ceil().max(0.0) as i8;
+    let label = ui.painter().layout_no_wrap(count.to_owned(), FontId::proportional(12.0), p.text).size().x.max(56.0) + 4.0;
+    let widest = (room.x - label - FLOAT_ROW * 4.0 - 6.0 * 5.0 - 16.0).max(FIND_NARROW);
+    let least = FLOAT_ROW - 2.0;
+    let height = size[1].map(|h| h.min(room.y - 16.0).max(least));
+    let tallest = height.unwrap_or((room.y / 2.0 - 16.0).max(least));
+    let wanted = ui.painter().layout_no_wrap(text.clone(), font.clone(), p.text).size().x + 32.0;
+    let width = size[0].unwrap_or(wanted.ceil().max(FIND_WIDTH)).min(widest);
+    ui.set_max_width(ui.available_width().max(room.x));
+    let shown = egui::Frame::NONE
+        .fill(p.editor)
+        .stroke(Stroke::new(1.0, if focused { p.accent } else { p.outline }))
+        .corner_radius(6.0)
+        .show(ui, |ui| {
+            ui.set_width(width);
+            solid_scroll(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("find")
+                .max_height(tallest)
+                .min_scrolled_height(tallest)
+                .show(ui, |ui| {
+                    let field = egui::TextEdit::multiline(text)
+                        .id(id)
+                        .font(font)
+                        .hint_text("Find")
+                        .desired_rows(1)
+                        .desired_width(width)
+                        .min_size(Vec2::new(0.0, height.unwrap_or(0.0)))
+                        .char_limit(FIND_LONGEST)
+                        .return_key(egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter))
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 9, right: 9, top: above, bottom: below }));
+                    ui.add(field)
+                })
+                .inner
+        });
+    egui::Response { rect: shown.response.rect.shrink(1.0), ..shown.inner }
+}
+
+fn solid_scroll(ui: &mut egui::Ui) {
+    ui.spacing_mut().scroll = egui::style::ScrollStyle { bar_width: 6.0, bar_inner_margin: 4.0, bar_outer_margin: 0.0, handle_min_length: 24.0, foreground_color: true, ..egui::style::ScrollStyle::solid() };
 }
 
 fn box_label(ui: &mut egui::Ui, text: &str, min_width: f32, p: &Palette) {
@@ -11612,6 +11818,146 @@ mod tests {
     }
 
     #[test]
+    fn the_find_box_takes_lines_and_grows_but_never_past_the_text() {
+        sandbox("find-lines");
+        let mut app = app(Vec::new(), true);
+        app.docs[0].text = "a one\ntwo b\na ONE\ntwo b".into();
+        let mut screen = Screen::new(&mut app);
+        screen.press(&mut app, command(), Key::F);
+        let size = |screen: &Screen| egui::AreaState::load(&screen.ctx, egui::Id::unique("find-bar")).unwrap().rect();
+        screen.settle(&mut app);
+        let small = size(&screen);
+        screen.show(&mut app, vec![egui::Event::Text("one".into())], Modifiers::NONE);
+        screen.settle(&mut app);
+        assert!((size(&screen).size() - small.size()).length() < 2.0, "a short search shouldn't change the box");
+        screen.press(&mut app, command(), Key::Enter);
+        screen.show(&mut app, vec![egui::Event::Text("two".into())], Modifiers::NONE);
+        screen.settle(&mut app);
+        assert_eq!(app.w.find_text, "one\ntwo");
+        assert_eq!(app.w.find_matches, vec![(2, 9), (14, 21)]);
+        assert!(size(&screen).height() > small.height() + 10.0, "two lines need a taller box");
+        screen.press(&mut app, Modifiers::NONE, Key::Enter);
+        screen.settle(&mut app);
+        assert_eq!((app.w.find_index, app.w.find_text.as_str()), (Some(1), "one\ntwo"), "Enter alone should go to the next match");
+        screen.press(&mut app, Modifiers::SHIFT, Key::Enter);
+        screen.settle(&mut app);
+        assert_eq!((app.w.find_index, app.w.find_text.as_str()), (Some(0), "one\ntwo"));
+        app.w.find_text = format!("{}\nshort", "wide ".repeat(10).trim_end());
+        screen.settle(&mut app);
+        assert!(size(&screen).height() < small.height() + 24.0, "a line was wrapped with room to spare");
+        for text in ["wide ".repeat(16), "wide ".repeat(400), "line\n".repeat(300), "x".repeat(FIND_LONGEST)] {
+            app.w.find_text = text;
+            screen.settle(&mut app);
+            screen.settle(&mut app);
+            let now = size(&screen);
+            assert!(now.width() > small.width() + 50.0 || now.height() > small.height() + 50.0, "it didn't grow: {now:?}");
+            assert!(now.width() <= app.w.float_room.x && now.height() <= app.w.float_room.y, "{now:?} is bigger than {:?}", app.w.float_room);
+            assert!(now.left() >= 0.0 && now.top() >= TAB_BAR_HEIGHT && now.right() <= 960.0 && now.bottom() <= 640.0, "{now:?} is off the text");
+        }
+        app.w.find_text = "one".to_owned();
+        screen.settle(&mut app);
+        assert!((size(&screen).size() - small.size()).length() < 2.0, "it should shrink again");
+        assert_eq!(app.docs[0].text, "a one\ntwo b\na ONE\ntwo b", "finding must never change the text");
+    }
+
+    #[test]
+    fn the_find_box_can_be_dragged_bigger_and_smaller() {
+        sandbox("find-drag");
+        let mut app = app(Vec::new(), true);
+        app.docs[0].text = "one two one".into();
+        let mut screen = Screen::new(&mut app);
+        screen.press(&mut app, command(), Key::F);
+        screen.show(&mut app, vec![egui::Event::Text("one".into())], Modifiers::NONE);
+        screen.settle(&mut app);
+        let size = |screen: &Screen| egui::AreaState::load(&screen.ctx, egui::Id::unique("find-bar")).unwrap().rect();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let drag = |screen: &mut Screen, app: &mut Stillpad, from: egui::Pos2, by: Vec2| {
+            screen.show(app, vec![egui::Event::PointerMoved(from)], Modifiers::NONE);
+            screen.show(app, vec![button(from, true)], Modifiers::NONE);
+            for part in 1..=8 {
+                screen.show(app, vec![egui::Event::PointerMoved(from + by * (part as f32 / 8.0))], Modifiers::NONE);
+            }
+            screen.show(app, vec![button(from + by, false)], Modifiers::NONE);
+            screen.settle(app);
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 2.0;
+        let first = size(&screen);
+        drag(&mut screen, &mut app, egui::pos2(first.left() + 2.0, first.bottom() - 8.0), Vec2::new(-120.0, -90.0));
+        let wide = size(&screen);
+        assert!(near(wide.width(), first.width() + 120.0) && near(wide.height(), first.height()), "{first:?} became {wide:?}");
+        drag(&mut screen, &mut app, egui::pos2(wide.center().x, wide.top() + 2.0), Vec2::new(-60.0, -100.0));
+        let tall = size(&screen);
+        assert!(near(tall.width(), wide.width()) && near(tall.height(), wide.height() + 100.0), "{wide:?} became {tall:?}");
+        drag(&mut screen, &mut app, tall.min + Vec2::splat(4.0), Vec2::new(40.0, 50.0));
+        let both = size(&screen);
+        assert!(near(both.width(), tall.width() - 40.0) && near(both.height(), tall.height() - 50.0), "{tall:?} became {both:?}");
+        assert!([wide, tall, both].iter().all(|r| near(r.right(), first.right()) && near(r.bottom(), first.bottom())), "the other corner moved");
+        assert_eq!(screen.focus(), Some(egui::Id::unique("find-field")), "the keyboard should stay in the find box");
+        drag(&mut screen, &mut app, both.min + Vec2::splat(4.0), Vec2::new(-2000.0, -2000.0));
+        let most = size(&screen);
+        assert!(near(most.width(), app.w.float_room.x - FLOAT_GAP * 2.0) && near(most.height(), app.w.float_room.y - FLOAT_GAP * 2.0), "{most:?}");
+        drag(&mut screen, &mut app, most.min + Vec2::splat(4.0), Vec2::new(2000.0, 2000.0));
+        let least = size(&screen);
+        assert!(least.width() < first.width() && least.width() > 200.0 && near(least.height(), first.height()), "{least:?}");
+        app.w.find_text = "zz".to_owned();
+        screen.settle(&mut app);
+        let least = size(&screen);
+        app.w.find_text = "line\n".repeat(20);
+        screen.settle(&mut app);
+        assert_eq!(size(&screen).size(), least.size(), "a size that was chosen should be kept");
+        screen.click(&mut app, least.left() + 4.0, least.top() + 4.0);
+        for pressed in [true, false, true, false] {
+            screen.time -= 0.08;
+            screen.show(&mut app, vec![button(least.min + Vec2::splat(4.0), pressed)], Modifiers::NONE);
+        }
+        screen.settle(&mut app);
+        assert_eq!(app.w.find_size, [None; 2], "a double-click should size it by itself again");
+        assert_eq!(app.docs[0].text, "one two one");
+    }
+
+    #[test]
+    fn wrapped_lines_are_joined_to_their_number() {
+        sandbox("wrap-marks");
+        let mut app = app(Vec::new(), true);
+        app.settings.line_numbers = true;
+        app.settings.spell_check = false;
+        let mut screen = Screen::new(&mut app);
+        let mut marks = |app: &mut Stillpad, text: &str, wrap: bool| {
+            app.docs[0].text = text.into();
+            app.settings.line_wrap = wrap;
+            screen.settle(app);
+            screen.time += 0.1;
+            let mut raw = window_state(true, false);
+            raw.time = Some(screen.time);
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0)));
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut out = screen.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            let shapes = std::mem::take(&mut out.shapes);
+            out.drop_without_applying_deltas();
+            let mut found = (Vec::new(), Vec::new());
+            for s in shapes {
+                if let egui::Shape::LineSegment { points: [a, b], .. } = s.shape {
+                    if s.clip_rect.left() < 1.0 && s.clip_rect.right() < 120.0 && a.y > TAB_BAR_HEIGHT {
+                        if a.x == b.x { found.0.push((a.y, b.y)) } else { found.1.push((a, b)) }
+                    }
+                }
+            }
+            found
+        };
+        let long = "word ".repeat(80);
+        assert_eq!(marks(&mut app, "one\n\ntwo", true), (vec![], vec![]), "nothing is wrapped");
+        assert_eq!(marks(&mut app, &long, false), (vec![], vec![]), "wrap is off");
+        let (down, across) = marks(&mut app, &format!("one\n{long}\ntwo\n{long}"), true);
+        assert_eq!((down.len(), across.len()), (2, 2), "one mark for each wrapped line");
+        for ((from, to), (a, b)) in down.iter().zip(&across) {
+            assert!(to > from && a.y == *to && b.x > a.x, "the turn should be at the end of the line down");
+        }
+        let (down, across) = marks(&mut app, &"word ".repeat(20_000), true);
+        assert!(!down.is_empty() && across.is_empty(), "the end of the line is far below");
+        assert!(down.windows(2).all(|w| (w[0].1 - w[1].0).abs() < 1.0), "there's a gap in the line: {down:?}");
+    }
+
+    #[test]
     fn ctrl_f_finds_steps_through_matches_and_closes() {
         let dir = sandbox("find");
         let f = dir.join("a.txt");
@@ -12037,25 +12383,28 @@ mod tests {
         sandbox("spell-fix");
         let (mut app, mut screen) = spell_app("wrnog right");
         assert!(squiggles_reach(&mut screen, &mut app, 1));
-        assert!(!right_click(&mut screen, &mut app, 95.0, 60.0), "a menu for a word that's right");
-        assert!(!right_click(&mut screen, &mut app, 600.0, 60.0), "a menu beside the text");
+        for x in [95.0, 600.0] {
+            assert!(right_click(&mut screen, &mut app, x, 60.0));
+            assert!(app.w.text_menu.as_ref().unwrap().word.is_none(), "spelling offered for a word that's right");
+            screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        }
         assert!(right_click(&mut screen, &mut app, 30.0, 60.0));
-        assert_eq!(app.w.spell_menu.as_ref().unwrap().guesses.as_deref(), Some(&["wrong".to_owned(), "wring".to_owned()][..]));
-        let menu = app.w.spell_menu.as_ref().unwrap().pos;
+        assert_eq!(app.w.text_menu.as_ref().unwrap().guesses.as_deref(), Some(&["wrong".to_owned(), "wring".to_owned()][..]));
+        let menu = app.w.text_menu.as_ref().unwrap().pos;
         screen.click(&mut app, menu.x + 40.0, menu.y + 22.0);
         screen.settle(&mut app);
         assert_eq!(app.docs[0].text, "wrong right");
-        assert!(app.docs[0].dirty() && app.w.spell_menu.is_none() && !egui::Popup::is_any_open(&screen.ctx));
+        assert!(app.docs[0].dirty() && app.w.text_menu.is_none() && !egui::Popup::is_any_open(&screen.ctx));
         screen.press(&mut app, command(), Key::Z);
         assert_eq!(app.docs[0].text, "wrnog right", "undo should bring the word back");
         assert!(right_click(&mut screen, &mut app, 30.0, 60.0));
         screen.press(&mut app, Modifiers::NONE, Key::Escape);
-        assert!(app.w.spell_menu.is_none());
+        assert!(app.w.text_menu.is_none());
         assert_eq!(app.docs[0].text, "wrnog right");
         assert!(right_click(&mut screen, &mut app, 30.0, 60.0));
         screen.click(&mut app, 600.0, 400.0);
         screen.settle(&mut app);
-        assert!(app.w.spell_menu.is_none());
+        assert!(app.w.text_menu.is_none());
         screen.show(&mut app, vec![egui::Event::Text("!".into())], Modifiers::NONE);
         assert_eq!(app.docs[0].text, "wrnog right!", "typing should carry on after the menu closes");
     }
@@ -12298,29 +12647,140 @@ mod tests {
         app.active = 0;
         let mut screen = Screen::new(&mut app);
         let doc = &app.docs[0];
-        app.w.spell_menu = Some(SpellMenu { doc: doc.id, version: doc.text.version(), start: 0, word: "one".to_owned(), pos: egui::pos2(100.0, 100.0), guesses: None, opening: false });
+        app.w.text_menu = Some(TextMenu { doc: doc.id, version: doc.text.version(), pos: egui::pos2(100.0, 100.0), word: Some((0, "one".to_owned())), guesses: None, asked: 1e9, opening: false });
         screen.show(&mut app, Vec::new(), Modifiers::NONE);
-        assert!(app.w.spell_menu.is_some());
+        assert!(app.w.text_menu.is_some());
         app.active = 1;
         app.sync_panes();
         screen.settle(&mut app);
-        assert!(app.w.spell_menu.is_none(), "it would open by itself on coming back");
+        assert!(app.w.text_menu.is_none(), "it would open by itself on coming back");
     }
 
     #[test]
     fn a_right_click_waits_for_a_slow_dictionary() {
         sandbox("spell-slow");
         let (mut app, mut screen) = spell_app("wrnog right");
-        app.speller = Some(Speller::start(&screen.ctx, Default::default(), || {
-            std::thread::sleep(std::time::Duration::from_millis(400));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        app.speller = Some(Speller::start(&screen.ctx, Default::default(), move || {
+            let _ = wait.recv();
             opened(Fake)
         }));
         assert!(!right_click(&mut screen, &mut app, 30.0, 60.0), "the dictionary isn't open yet");
-        for _ in 0..100 {
+        go.send(()).unwrap();
+        for _ in 0..1000 {
             screen.show(&mut app, Vec::new(), Modifiers::NONE);
+            if egui::Popup::is_any_open(&screen.ctx) {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(egui::Popup::is_any_open(&screen.ctx), "the menu never came");
+        assert!(app.w.text_menu.as_ref().unwrap().guesses.is_some());
+    }
+
+    #[test]
+    fn a_stuck_dictionary_never_keeps_the_menu_away() {
+        sandbox("spell-stuck");
+        let (mut app, mut screen) = spell_app("wrnog right");
+        let (_go, wait) = std::sync::mpsc::channel::<()>();
+        app.speller = Some(Speller::start(&screen.ctx, Default::default(), move || {
+            let _ = wait.recv();
+            opened(Fake)
+        }));
+        assert!(!right_click(&mut screen, &mut app, 30.0, 60.0));
+        app.w.text_menu.as_mut().unwrap().asked -= GUESS_WAIT;
+        screen.settle(&mut app);
+        assert!(egui::Popup::is_any_open(&screen.ctx) && app.w.text_menu.as_ref().unwrap().word.is_none());
+    }
+
+    fn pick_item(screen: &mut Screen, app: &mut Stillpad, row: usize) -> (String, bool) {
+        let menu = app.w.text_menu.as_ref().unwrap().pos;
+        let pos = menu + Vec2::new(40.0, 20.0 + row as f32 * 32.0);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let (mut copied, mut paste) = (String::new(), false);
+        for events in [vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], Vec::new()] {
+            screen.time += 0.1;
+            let mut raw = window_state(true, false);
+            raw.time = Some(screen.time);
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0)));
+            raw.events = events;
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut out = screen.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            for command in std::mem::take(&mut out.platform_output).commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    copied = text;
+                }
+            }
+            paste |= out.viewport_output.values().any(|v| v.commands.contains(&ViewportCommand::RequestPaste));
+            out.drop_without_applying_deltas();
+        }
+        (copied, paste)
+    }
+
+    #[test]
+    fn right_click_finds_what_is_highlighted() {
+        sandbox("text-menu-find");
+        let mut app = app(Vec::new(), true);
+        app.docs[0].text = "one two one\nthree".into();
+        app.settings.spell_check = false;
+        let mut screen = Screen::new(&mut app);
+        screen.click(&mut app, 500.0, 300.0);
+        for (cursor, found) in [(3, "one"), (15, "one two one\nthr"), (0, "")] {
+            let offered = !found.is_empty();
+            app.w.find_open = false;
+            app.w.find_text = "old".to_owned();
+            app.docs[0].view.anchor = 0;
+            app.docs[0].view.cursor = cursor;
+            assert!(right_click(&mut screen, &mut app, 20.0, 60.0));
+            let menu = app.w.text_menu.as_ref().unwrap().pos;
+            for y in [116.0, 122.0, 128.0] {
+                if app.w.text_menu.is_some() {
+                    screen.click(&mut app, menu.x + 40.0, menu.y + y);
+                }
+            }
+            screen.settle(&mut app);
+            assert_eq!(app.w.find_open, offered);
+            if offered {
+                assert_eq!(app.w.find_text, found);
+                assert_eq!(app.w.find_matches.len(), if cursor == 3 { 2 } else { 1 });
+                screen.show(&mut app, vec![egui::Event::Text("two".into())], Modifiers::NONE);
+                screen.settle(&mut app);
+                assert_eq!(app.w.find_text, "two", "typing should go to the find box");
+                assert_eq!(app.docs[0].text, "one two one\nthree");
+            }
+            screen.press(&mut app, Modifiers::NONE, Key::Escape);
+        }
+    }
+
+    #[test]
+    fn right_click_can_cut_copy_and_paste() {
+        for spelling in [false, true] {
+            sandbox("text-menu");
+            let mut app = app(Vec::new(), true);
+            app.docs[0].text = "hello there".into();
+            app.settings.spell_check = spelling;
+            let mut screen = Screen::new(&mut app);
+            screen.click(&mut app, 500.0, 300.0);
+            app.docs[0].view.anchor = 0;
+            app.docs[0].view.cursor = 5;
+            assert!(right_click(&mut screen, &mut app, 30.0, 60.0));
+            assert_eq!(app.docs[0].view.range(), (0, 5), "a right-click on the selection should keep it");
+            assert_eq!(pick_item(&mut screen, &mut app, 1), ("hello".to_owned(), false));
+            assert!(app.docs[0].text == "hello there" && app.w.text_menu.is_none());
+            assert!(right_click(&mut screen, &mut app, 30.0, 60.0));
+            assert_eq!(pick_item(&mut screen, &mut app, 0), ("hello".to_owned(), false));
+            assert_eq!(app.docs[0].text, " there");
+            assert!(right_click(&mut screen, &mut app, 600.0, 60.0));
+            assert_eq!(app.docs[0].view.range(), (6, 6), "the cursor should go where the click was");
+            assert_eq!(pick_item(&mut screen, &mut app, 1), (String::new(), false), "nothing is selected, so nothing to copy");
+            screen.press(&mut app, Modifiers::NONE, Key::Escape);
+            assert!(right_click(&mut screen, &mut app, 600.0, 60.0));
+            assert_eq!(pick_item(&mut screen, &mut app, 2), (String::new(), true));
+            screen.show(&mut app, vec![egui::Event::Paste(" hello".into())], Modifiers::NONE);
+            assert_eq!(app.docs[0].text, " there hello");
+            screen.press(&mut app, command(), Key::Z);
+            assert_eq!(app.docs[0].text, " there");
+        }
     }
 
     #[test]
@@ -12329,10 +12789,10 @@ mod tests {
         let (mut app, mut screen) = spell_app("wrnone Wrnone wrnone\u{2019}s wrnog");
         assert!(squiggles_reach(&mut screen, &mut app, 4));
         assert!(right_click(&mut screen, &mut app, 30.0, 60.0));
-        assert_eq!(app.w.spell_menu.as_ref().unwrap().guesses.as_deref(), Some(&[][..]));
-        let menu = app.w.spell_menu.as_ref().unwrap().pos;
+        assert_eq!(app.w.text_menu.as_ref().unwrap().guesses.as_deref(), Some(&[][..]));
+        let menu = app.w.text_menu.as_ref().unwrap().pos;
         let mut y = menu.y + 12.0;
-        while app.w.spell_menu.is_some() && y < menu.y + 90.0 {
+        while app.w.text_menu.is_some() && y < menu.y + 90.0 {
             screen.click(&mut app, menu.x + 40.0, y);
             y += 6.0;
         }
@@ -14294,6 +14754,11 @@ mod tests {
                 app.settings.status_bar = roll(2) == 0;
                 app.settings.show_whitespace = roll(2) == 0;
                 app.settings.spell_check = roll(4) > 0;
+                if roll(4) == 0 {
+                    app.w.find_open = true;
+                    app.w.find_text = ["", "e", "two\n", "word word\nword"][roll(4)].repeat(1 + roll(40));
+                    app.w.find_size = [[None, Some(roll(3000) as f32)][roll(2)], [None, Some(roll(3000) as f32)][roll(2)]];
+                }
                 if roll(8) == 0 {
                     app.settings.spell_languages = [Vec::new(), vec!["en-US".to_owned()], vec!["xx".to_owned()]][roll(3)].clone();
                     app.spell_check_changed();

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/preview.png" alt="Stillpad: Simple &amp; Calm. The editor in its Everforest dark theme, with three tabs open" width="760">
+  <img src="assets/preview.png" alt="Stillpad: Simple &amp; Calm. The editor in its Everforest dark theme, with three tabs open and a thin line joining a wrapped line to its number" width="760">
 </p>
 
 <p align="center">
@@ -60,7 +60,8 @@ On Mac and Linux, Stillpad tells you when there's an update and opens the downlo
 - A file changed by another program updates by itself, unless you have unsaved changes in it
 - Opens where you left it, at the same size
 - Keeps each file's line endings
-- Find, with every match highlighted, and Go to line
+- Find, with every match highlighted, across more than one line if you like, and Go to line
+- Right-click the text to cut, copy or paste, or to find what you have highlighted
 - Spell check, with a red squiggle under words that look wrong. Right-click one for suggestions, or to add it to your dictionary. It uses the dictionaries already on your computer, and nothing you type is sent anywhere
 - Twelve themes, light and dark
 - No title bar and one small menu: just your text
@@ -93,7 +94,7 @@ Click the stones at the top left. The same menu has New tab, Open, Save, Save as
 | Ctrl+O | Cmd+O | Open |
 | Ctrl+S | Cmd+S | Save |
 | Ctrl+Shift+S | Cmd+Shift+S | Save as |
-| Ctrl+F | Cmd+F | Find |
+| Ctrl+F | Cmd+F | Find. Enter goes to the next match, Ctrl+Enter (Cmd+Enter on Mac) adds a line |
 | F3, Shift+F3 | F3, Shift+F3 | Next or previous match |
 | Ctrl+G | Cmd+G | Go to line |
 | Shift+F7 | Shift+F7 | Spell check on or off |
