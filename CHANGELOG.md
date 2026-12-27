@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (not released yet)
+## 0.7.0 (2026-12-27)
 
 - Spell check: misspelled words get a red squiggle. It's on by default: press Shift+F7, or use the stones menu, to switch it off and on. It uses the dictionaries already on your computer, and nothing you type is sent anywhere. The word you are typing isn't marked until you finish it.
 - Spelling follows your computer's languages. To choose for yourself, tick one or more under "Spelling" in the stones menu. "Get more languages…" shows you where to add one, and it appears in the list without restarting. Words in an alphabet that none of them use aren't marked.
