@@ -105,6 +105,10 @@ Click the stones at the top left. The same menu has New tab, Open, Save, Save as
 | Ctrl+scroll wheel | Cmd+scroll | Bigger or smaller text |
 | Ctrl+0 | Cmd+0 | Text size back to 15 |
 
+## Licence
+
+The code is open source, under the [Apache License 2.0](LICENSE). **The Stillpad name, logo and other branding aren't included.** You're welcome to share your own version, but give it a different name and logo. Details are in the [notice](NOTICE.md).
+
 ## Get in touch
 
 Ideas or bugs: [open an issue](https://github.com/Hoyle95/stillpad/issues), or contact me through [my website](https://matthoyle.me/#contact).
