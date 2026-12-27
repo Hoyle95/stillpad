@@ -74,7 +74,8 @@ Click the stones at the top left. The same menu has New tab, Open, Save, Save as
 | Line numbers | Off | |
 | Line wrap | On | |
 | Show whitespace | Off | Dots for spaces, arrows for tabs |
-| Spell check | Off | Marks misspelled words, in the languages set on your computer. Skips web addresses, file paths, words in capitals and words with numbers in them. On Linux it needs a Hunspell dictionary, which most desktops already have |
+| Spell check | On | Marks misspelled words. Skips web addresses, file paths, words in capitals and words with numbers in them. On Linux it needs a Hunspell dictionary, which most desktops already have |
+| Spelling | Match Windows (or system) | The languages to check. It follows your computer's languages, or you can tick one or more yourself: a word is right if any of them knows it. The list shows the dictionaries on your computer. "Get more languages…" opens your computer's settings to add one, or on Linux says what to install |
 | Status bar | Off | Line and column, words and characters, text size, line endings and encoding. Click the line and column to go to a line |
 | Auto save | Off | Saves a file a second after you stop typing. Untitled tabs aren't saved to disk, but still come back when you reopen Stillpad |
 | Last tab closes Stillpad | Off | Off: closing the last tab leaves a new blank one. On: closing the last tab closes Stillpad, and it opens empty next time. With several windows open, closing a window's last tab always closes just that window |

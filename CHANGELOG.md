@@ -2,9 +2,13 @@
 
 ## 0.7.0 (not released yet)
 
-- Spell check: misspelled words get a red squiggle. Turn it on in the stones menu, or press Shift+F7 to switch it on and off. It uses the dictionaries already on your computer, and nothing you type is sent anywhere. The word you are typing isn't marked until you finish it.
+- Spell check: misspelled words get a red squiggle. It's on by default: press Shift+F7, or use the stones menu, to switch it off and on. It uses the dictionaries already on your computer, and nothing you type is sent anywhere. The word you are typing isn't marked until you finish it.
+- Spelling follows your computer's languages. To choose for yourself, tick one or more under "Spelling" in the stones menu. "Get more languages…" shows you where to add one, and it appears in the list without restarting. Words in an alphabet that none of them use aren't marked.
 - Right-click a marked word to pick the right spelling, or to add it to your dictionary. Added words are kept in Stillpad's own data folder.
 - The window is flat: the thin lines around its edge and along the top are gone.
+- The same small gap everywhere: around the highlight behind the stones, above the tabs, and between sides next to each other. The tabs are a little taller and start further left.
+- Fixed an empty window that could open if a tab was closed at the same moment as it was dragged out.
+- Fixed a crash when dragging a tab while its window had almost no size.
 - Fixed Stillpad not starting on a Windows PC without Microsoft's Visual C++ files. They are now built in, so the portable copy really is one file that runs by itself.
 
 ## 0.6.0 (2026-12-22)

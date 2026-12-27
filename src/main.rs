@@ -14,7 +14,7 @@ const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
 const RELEASES_PAGE: &str = "https://github.com/Hoyle95/stillpad/releases/latest";
 const TAB_BAR_HEIGHT: f32 = 40.0;
 const ICON_GAP: f32 = 4.0;
-const ICON_BOX: f32 = 36.0;
+const ICON_BOX: f32 = 32.0;
 const ICON_SLOT: f32 = ICON_BOX + ICON_GAP * 2.0;
 const NUMBER_LEFT: f32 = 9.0;
 const NUMBER_RIGHT: f32 = 4.0;
@@ -1572,7 +1572,8 @@ const TEXT_ROUND: u8 = 8;
 const TAB_SLIDE: f32 = 18.0;
 const TAB_DRAG_SLIDE: f32 = 500.0;
 const PANE_LEAST: f32 = 60.0;
-const TAB_TOP: f32 = 8.0;
+const TAB_TOP: f32 = ICON_GAP;
+const TAB_ROUND: u8 = 7;
 const RESIZE_FRAME: std::time::Duration = std::time::Duration::from_millis(50);
 const RESIZE_BURST: std::time::Duration = std::time::Duration::from_millis(100);
 const PANE_WIDE: f32 = 120.0;
@@ -2237,7 +2238,7 @@ impl Stillpad {
             return hit;
         }
         if own.expand(DRAG_SLACK).contains(pos) {
-            let inside = own.shrink(1.0).clamp(pos);
+            let inside = own.shrink2((own.size() / 2.0).clamp(Vec2::ZERO, Vec2::splat(1.0))).clamp(pos);
             return (me, if pos.y < TAB_BAR_HEIGHT { self.drop_at(&self.w, inside, id) } else { Drop::Nothing });
         }
         (me, if self.tabs().len() > 1 { Drop::NewWindow } else { Drop::Nothing })
@@ -2282,7 +2283,8 @@ impl Stillpad {
             }
             return;
         };
-        let Some(pos) = ctx.pointer_interact_pos().filter(|_| !self.w.drag_off && !self.has_dialog()) else {
+        let here = self.index_of(id).is_some();
+        let Some(pos) = ctx.pointer_interact_pos().filter(|_| here && !self.w.drag_off && !self.has_dialog()) else {
             self.end_drag();
             return;
         };
@@ -2473,7 +2475,7 @@ impl Stillpad {
             } else {
                 egui::Rect::from_min_max(egui::pos2(bar.line, bar.area.top()), egui::pos2(bar.line, bar.area.bottom()))
             };
-            let grip = line.expand2(if bar.down { Vec2::new(0.0, 3.0) } else { Vec2::new(TAB_TOP / 2.0, 0.0) });
+            let grip = line.expand2(if bar.down { Vec2::new(0.0, 3.0) } else { Vec2::new(4.0, 0.0) });
             let sense = if self.has_dialog() { Sense::hover() } else { Sense::click_and_drag() };
             let icon = if bar.down { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal };
             let resp = ui.interact(grip, egui::Id::unique(("pane-bar", self.w.id, &bar.path)), sense).on_hover_cursor(icon);
@@ -2829,6 +2831,7 @@ struct Win {
     drag_off: bool,
     theme_open: bool,
     scheme_open: bool,
+    languages_open: bool,
     focus_editor: bool,
     was_focused: bool,
     placed: bool,
@@ -2885,6 +2888,7 @@ impl Win {
             drag_off: false,
             theme_open: false,
             scheme_open: false,
+            languages_open: false,
             focus_editor: true,
             was_focused: true,
             placed: false,
@@ -2967,6 +2971,9 @@ struct Stillpad {
     look: u64,
     speller: Option<Speller>,
     spell_asked: bool,
+    languages: Vec<(String, String)>,
+    newer_speller: Option<Speller>,
+    languages_sought: bool,
 }
 
 impl Stillpad {
@@ -3025,6 +3032,9 @@ impl Stillpad {
             look: 0,
             speller: None,
             spell_asked: false,
+            languages: Vec::new(),
+            newer_speller: None,
+            languages_sought: false,
         };
         if let Some(n) = notice {
             app.say(n);
@@ -4236,15 +4246,75 @@ impl Stillpad {
 
     fn spell_check_changed(&mut self) {
         self.speller = None;
+        self.newer_speller = None;
         self.spell_asked = self.settings.spell_check;
+    }
+
+    fn new_speller(&self, ctx: &egui::Context) -> Speller {
+        let chosen = self.settings.spell_languages.clone();
+        Speller::start(ctx, own_words().unwrap_or_default(), move || system_dictionary(&chosen))
+    }
+
+    fn look_for_languages(&mut self, ctx: &egui::Context) {
+        if self.newer_speller.is_none() {
+            self.newer_speller = Some(self.new_speller(ctx));
+            ctx.request_repaint();
+        }
+    }
+
+    fn take_newer_speller(&mut self, ctx: &egui::Context) {
+        let Some(newer) = &mut self.newer_speller else { return };
+        newer.collect();
+        let Some(found) = &newer.languages else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        };
+        let same = found.len() == self.languages.len() && found.iter().all(|l| self.languages.contains(l));
+        let newer = self.newer_speller.take();
+        if !same {
+            self.languages.clear();
+            self.speller = newer;
+            self.repaint_all = true;
+        }
+    }
+
+    fn more_languages(&mut self) {
+        self.languages_sought = true;
+        if cfg!(test) {
+            return;
+        }
+        let opened = if cfg!(windows) {
+            let explorer = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("explorer.exe"), |w| PathBuf::from(w).join("explorer.exe"));
+            std::process::Command::new(explorer).arg("ms-settings:regionlanguage").spawn().map(drop)
+        } else if cfg!(target_os = "macos") {
+            std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.keyboard").spawn().map(drop)
+        } else {
+            return self.say(MORE_LANGUAGES.to_owned());
+        };
+        if let Err(e) = opened {
+            self.say(format!("{MORE_LANGUAGES}\n\n{e}"));
+        }
     }
 
     fn update_speller(&mut self, ctx: &egui::Context) {
         if !self.settings.spell_check {
             self.speller = None;
+            self.newer_speller = None;
             return;
         }
-        let speller = self.speller.get_or_insert_with(|| Speller::start(ctx, own_words().unwrap_or_default(), system_dictionary));
+        if self.languages_sought && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
+            self.look_for_languages(ctx);
+        }
+        self.take_newer_speller(ctx);
+        if self.speller.is_none() {
+            self.speller = Some(self.new_speller(ctx));
+        }
+        let Some(speller) = &mut self.speller else { return };
+        for w in std::iter::once(&mut self.w).chain(&mut self.others) {
+            if w.spell_menu.as_ref().is_some_and(|m| !w.panes.iter().any(|p| p.active == m.doc)) {
+                w.spell_menu = None;
+            }
+        }
         let (marks, missing, guesses) = speller.collect();
         if let Some(found) = guesses {
             for w in std::iter::once(&mut self.w).chain(&mut self.others) {
@@ -4261,6 +4331,12 @@ impl Stillpad {
             }
         }
         self.repaint_all |= marks;
+        if let Some(languages) = speller.languages.take() {
+            if self.languages.is_empty() {
+                self.languages = languages;
+                self.languages.sort_by_key(|(tag, _)| !self.settings.spell_languages.iter().any(|c| same_language(c, tag)));
+            }
+        }
         if missing && std::mem::take(&mut self.spell_asked) {
             self.say(NO_DICTIONARY.to_owned());
         }
@@ -4309,12 +4385,11 @@ impl Stillpad {
 
         self.move_window(ui, rect, "drag");
 
-        let edge = window_edge(&ctx);
-        let icon_w = ICON_SLOT + edge;
+        let icon_w = ICON_SLOT;
         let buttons_w = WINDOW_BUTTON_WIDTH * 3.0;
 
         let icon_rect = egui::Rect::from_min_max(
-            rect.left_top() + Vec2::splat(edge + ICON_GAP),
+            rect.left_top() + Vec2::splat(ICON_GAP),
             egui::pos2(rect.left() + icon_w - ICON_GAP, rect.top() + TAB_BAR_HEIGHT - ICON_GAP),
         );
         let ppp = ctx.pixels_per_point();
@@ -4332,7 +4407,7 @@ impl Stillpad {
         let icon_draw = egui::Rect::from_min_size(icon_min, Vec2::splat(icon_size));
         self.drag_window(&icon_resp);
         if icon_resp.hovered() {
-            ui.painter().rect_filled(icon_rect, 6.0, p.button_hover);
+            ui.painter().rect_filled(icon_rect, CornerRadius::same(TAB_ROUND), p.editor);
         }
         ui.painter().image(
             tex.id(),
@@ -4349,10 +4424,14 @@ impl Stillpad {
         let settings = &mut self.settings;
         let theme_open = &mut self.w.theme_open;
         let scheme_open = &mut self.w.scheme_open;
+        let languages_open = &mut self.w.languages_open;
+        let languages = &self.languages;
         let mut changed = false;
         let mut theme_changed = false;
         let mut tab_changed = false;
         let mut spell_changed = false;
+        let mut more_languages = false;
+        let mut list_opened = false;
         let mut file_action = None;
         egui::Popup::menu(&icon_resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -4419,6 +4498,19 @@ impl Stillpad {
                         changed = true;
                         spell_changed = true;
                     }
+                    let was_open = *languages_open;
+                    if settings.spell_check && language_picker(ui, languages_open, &mut settings.spell_languages, languages, &mut more_languages) {
+                        changed = true;
+                        spell_changed = true;
+                    }
+                    if more_languages {
+                        ui.close();
+                    }
+                    if *languages_open && !was_open {
+                        list_opened = true;
+                        *scheme_open = false;
+                        *theme_open = false;
+                    }
                     ui.separator();
                     let schemes: Vec<(Scheme, &str)> = SCHEMES.iter().map(|(s, _, n)| (*s, *n)).collect();
                     if dropdown(ui, "Theme", scheme_open, &mut settings.scheme, &schemes, None) {
@@ -4446,6 +4538,9 @@ impl Stillpad {
                     }
                     if *theme_open {
                         *scheme_open = false;
+                    }
+                    if *theme_open || *scheme_open {
+                        *languages_open = false;
                     }
                     if stepper(ui, "Text size", &mut settings.font_size, MIN_FONT_SIZE, MAX_FONT_SIZE) {
                         changed = true;
@@ -4501,6 +4596,13 @@ impl Stillpad {
         }
         if spell_changed {
             self.spell_check_changed();
+        }
+        if list_opened {
+            self.look_for_languages(&ctx);
+        }
+        if more_languages {
+            self.w.languages_open = false;
+            self.more_languages();
         }
         if changed {
             if let Err(e) = self.settings.save() {
@@ -4729,7 +4831,7 @@ impl Stillpad {
                 if active {
                     painter.rect_filled(
                         body,
-                        CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 },
+                        CornerRadius { nw: TAB_ROUND, ne: TAB_ROUND, sw: 0, se: 0 },
                         p.editor,
                     );
                 } else if resp.hovered() {
@@ -5162,6 +5264,7 @@ impl Stillpad {
                 let spaced = |at: usize| doc.text.as_bytes()[at - 1].is_ascii_whitespace();
                 let cut_start = !doc.text.first_in_line(*b) && !spaced(b.start);
                 let cut_end = !ends_line && !spaced(b.end);
+                let mut counted = (0, 0);
                 words_to_check(seg, cut_start, cut_end, |a, z| {
                     let busy = |r: Option<(usize, usize)>| r.is_some_and(|(from, to)| from <= b.start + z && to >= b.start + a);
                     if let Some(pos) = right_click {
@@ -5173,7 +5276,10 @@ impl Stillpad {
                         });
                     }
                     if !busy(typing) && !busy(composing) && speller.wrong(&seg[a..z], &mut new_words) {
-                        paint_squiggle(&painter, g, origin, char_of(seg, a), char_of(seg, z), squiggle);
+                        let from = counted.1 + char_of(&seg[counted.0..], a - counted.0);
+                        let to = from + char_of(&seg[a..], z - a);
+                        counted = (z, to);
+                        paint_squiggle(&painter, g, origin, from, to, squiggle);
                     }
                 });
             }
@@ -6582,9 +6688,55 @@ fn reveal_cursor(ui: &egui::Ui, lay: &Lay, text: &Text, view: &mut View, view_h:
 trait Spelling {
     fn right(&self, word: &str) -> bool;
     fn suggest(&self, word: &str) -> Vec<String>;
+    fn reads(&self, _alphabet: Alphabet) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Alphabet {
+    Latin,
+    Greek,
+    Cyrillic,
+    Armenian,
+    Other,
+}
+
+fn alphabet(c: char) -> Alphabet {
+    match c {
+        'A'..='Z' | 'a'..='z' | '\u{c0}'..='\u{2af}' | '\u{1e00}'..='\u{1eff}' => Alphabet::Latin,
+        '\u{370}'..='\u{3ff}' | '\u{1f00}'..='\u{1fff}' => Alphabet::Greek,
+        '\u{400}'..='\u{52f}' | '\u{1c80}'..='\u{1c8f}' => Alphabet::Cyrillic,
+        '\u{530}'..='\u{58f}' => Alphabet::Armenian,
+        _ => Alphabet::Other,
+    }
+}
+
+fn alphabet_of_language(tag: &str) -> Alphabet {
+    let tag = tag.to_lowercase().replace('_', "-");
+    if tag.contains("-latn") {
+        return Alphabet::Latin;
+    }
+    if tag.contains("-cyrl") {
+        return Alphabet::Cyrillic;
+    }
+    match tag.split('-').next().unwrap_or_default() {
+        "ru" | "uk" | "be" | "bg" | "mk" | "sr" | "kk" | "ky" | "tg" | "mn" | "tt" | "ba" | "cv" | "ce" | "os" => Alphabet::Cyrillic,
+        "el" => Alphabet::Greek,
+        "hy" => Alphabet::Armenian,
+        "he" | "yi" | "ar" | "fa" | "ur" | "hi" | "bn" | "as" | "ta" | "te" | "ml" | "kn" | "gu" | "pa" | "or" | "mr" | "ne" | "si" | "th" | "lo" | "km" | "my"
+        | "ka" | "am" | "zh" | "ja" | "ko" => Alphabet::Other,
+        _ => Alphabet::Latin,
+    }
 }
 
 type Dictionary = Box<dyn Spelling>;
+
+#[derive(Default)]
+struct Opened {
+    dictionary: Option<Dictionary>,
+    languages: Vec<(String, String)>,
+}
 
 const SUGGESTIONS: usize = 6;
 
@@ -6617,6 +6769,16 @@ enum SpellPick {
 
 const SPELL_CACHE: usize = 100_000;
 const LONGEST_WORD: usize = 60;
+const LANGUAGES_HEIGHT: f32 = 108.0;
+const WORDS_WAITING: usize = 4000;
+const MORE_LANGUAGES: &str = if cfg!(windows) {
+    "Couldn't open Windows Settings.\n\nTo add a language, open Windows Settings, then Time & language, then Language & region."
+} else if cfg!(target_os = "macos") {
+    "Couldn't open System Settings.\n\nTo choose spelling languages, open System Settings, then Keyboard. Under Text Input, click Edit, then Spelling, then Set Up."
+} else {
+    "Spelling dictionaries come from your package manager. Their names usually start with hunspell, such as hunspell-fr for French.\n\nOnce one is installed, it appears in the Spelling list."
+};
+
 const NO_DICTIONARY: &str = if cfg!(windows) {
     "Windows has no spelling dictionary for your language, so spell check can't mark anything.\n\nTo add one, open Windows Settings, then Time & language, then Language & region, and add your language with its basic typing. Then turn spell check off and on again."
 } else if cfg!(target_os = "macos") {
@@ -6631,32 +6793,39 @@ struct SpellAnswers {
     missing: bool,
     guesses: Option<Guesses>,
     added: Vec<String>,
+    languages: Option<Vec<(String, String)>>,
 }
 
 struct Speller {
     known: std::collections::HashMap<String, Option<bool>>,
     ask: std::sync::mpsc::Sender<(SpellAsk, egui::ViewportId)>,
     answers: Arc<std::sync::Mutex<SpellAnswers>>,
+    waiting: usize,
+    held_back: bool,
+    languages: Option<Vec<(String, String)>>,
 }
 
 impl Speller {
-    fn start(ctx: &egui::Context, mut own: std::collections::HashSet<String>, open: fn() -> Option<Dictionary>) -> Self {
+    fn start(ctx: &egui::Context, mut own: std::collections::HashSet<String>, open: impl FnOnce() -> Opened + Send + 'static) -> Self {
         let (ask, asked) = std::sync::mpsc::channel::<(SpellAsk, egui::ViewportId)>();
         let answers: Arc<std::sync::Mutex<SpellAnswers>> = Arc::default();
         let out = answers.clone();
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("spelling".to_owned()).spawn(move || {
-            let dictionary = open();
+            let Opened { dictionary, languages } = unbroken(open).unwrap_or_default();
+            if let Ok(mut out) = out.lock() {
+                out.languages = Some(languages);
+            }
             while let Ok((ask, window)) = asked.recv() {
                 let mut found = SpellAnswers::default();
                 match (&dictionary, ask) {
                     (Some(d), SpellAsk::Check(words)) => found.words = words.into_iter().map(|w| {
-                        let good = spelled_right(&w, &own, d.as_ref());
+                        let good = unbroken(|| spelled_right(&w, &own, d.as_ref())).unwrap_or(true);
                         (w, good)
                     }).collect(),
                     (Some(d), SpellAsk::Suggest(word)) => {
-                        let good = spelled_right(&word, &own, d.as_ref());
-                        let list = if good { Vec::new() } else { suggestions(&word, d.as_ref()) };
+                        let good = unbroken(|| spelled_right(&word, &own, d.as_ref())).unwrap_or(true);
+                        let list = if good { Vec::new() } else { unbroken(|| suggestions(&word, d.as_ref())).unwrap_or_default() };
                         found.guesses = Some(Guesses { word, good, list });
                     }
                     (Some(_), SpellAsk::Add(word)) => {
@@ -6679,14 +6848,17 @@ impl Speller {
                 }
             }
         });
-        Self { known: std::collections::HashMap::new(), ask, answers }
+        Self { known: std::collections::HashMap::new(), ask, answers, waiting: 0, held_back: false, languages: None }
     }
 
     fn collect(&mut self) -> (bool, bool, Option<Guesses>) {
         let Ok(mut answers) = self.answers.lock() else { return (false, false, None) };
-        let SpellAnswers { words, missing, guesses, added } = std::mem::take(&mut *answers);
+        let SpellAnswers { words, missing, guesses, added, languages } = std::mem::take(&mut *answers);
         drop(answers);
-        let marks = !added.is_empty() || words.iter().any(|(_, good)| !good);
+        self.languages = languages.or(self.languages.take());
+        self.waiting = self.waiting.saturating_sub(words.len());
+        let again = !words.is_empty() && std::mem::take(&mut self.held_back);
+        let marks = again || !added.is_empty() || words.iter().any(|(_, good)| !good);
         self.known.extend(words.into_iter().map(|(w, good)| (w, Some(good))));
         for word in added {
             let word = word.to_lowercase();
@@ -6698,7 +6870,12 @@ impl Speller {
     fn wrong(&mut self, word: &str, new: &mut Vec<String>) -> bool {
         match self.known.get(word) {
             Some(answer) => *answer == Some(false),
+            None if self.waiting >= WORDS_WAITING => {
+                self.held_back = true;
+                false
+            }
             None => {
+                self.waiting += 1;
                 if self.known.len() >= SPELL_CACHE {
                     self.known.clear();
                 }
@@ -6716,6 +6893,10 @@ impl Speller {
     }
 }
 
+fn unbroken<T>(work: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok()
+}
+
 fn plain_word(word: &str) -> String {
     word.replace('\u{2019}', "'")
 }
@@ -6726,7 +6907,11 @@ fn own_words_path() -> PathBuf {
 
 fn own_words() -> std::io::Result<std::collections::HashSet<String>> {
     match std::fs::read(own_words_path()) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect()),
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes)
+                .map_err(|_| std::io::Error::other(format!("The dictionary file isn't saved as UTF-8, so Stillpad has left it as it is:\n\n{}", own_words_path().display())))?;
+            Ok(text.trim_start_matches('\u{feff}').lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
         Err(e) => Err(e),
     }
@@ -6765,6 +6950,9 @@ fn suggestions(word: &str, dictionary: &dyn Spelling) -> Vec<String> {
 
 fn spelled_right(word: &str, own: &std::collections::HashSet<String>, dictionary: &dyn Spelling) -> bool {
     let word = plain_word(word);
+    if word.chars().any(|c| c.is_alphabetic() && !dictionary.reads(alphabet(c))) {
+        return true;
+    }
     let mine = |w: &str| {
         own.contains(w) || w.chars().next().is_some_and(|c| c.is_uppercase() && own.contains(&(c.to_lowercase().to_string() + &w[c.len_utf8()..])))
     };
@@ -6773,8 +6961,8 @@ fn spelled_right(word: &str, own: &std::collections::HashSet<String>, dictionary
     one(&word) || (word.contains('-') && word.split('-').all(|part| part.chars().nth(1).is_none() || one(part)))
 }
 
-fn is_accent(c: char) -> bool {
-    ('\u{300}'..='\u{36f}').contains(&c)
+fn joins_letters(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}')
 }
 
 fn worth_checking(word: &str) -> bool {
@@ -6784,7 +6972,6 @@ fn worth_checking(word: &str) -> bool {
         match c {
             '-' => first = true,
             '\'' | '\u{2019}' => {}
-            c if is_accent(c) => {}
             c if c.is_lowercase() || (first && c.is_uppercase()) => {
                 letters += 1;
                 first = false;
@@ -6796,7 +6983,7 @@ fn worth_checking(word: &str) -> bool {
 }
 
 fn words_to_check(seg: &str, cut_start: bool, cut_end: bool, mut each: impl FnMut(usize, usize)) {
-    let in_word = |c: char| c.is_alphanumeric() || is_accent(c) || matches!(c, '_' | '\'' | '\u{2019}' | '-');
+    let in_word = |c: char| c.is_alphanumeric() || joins_letters(c) || matches!(c, '_' | '\'' | '\u{2019}' | '-');
     let edge = |c: char| matches!(c, '_' | '\'' | '\u{2019}' | '-');
     let mut at = 0;
     for chunk in seg.split(char::is_whitespace) {
@@ -6834,48 +7021,125 @@ fn looks_like_address(chunk: &str) -> bool {
     })
 }
 
+fn language_family(tag: &str) -> String {
+    tag.split(['-', '_']).next().unwrap_or_default().to_lowercase()
+}
+
+fn same_language(a: &str, b: &str) -> bool {
+    a.replace('_', "-").eq_ignore_ascii_case(&b.replace('_', "-"))
+}
+
+fn languages_to_open(chosen: &[String], system: &[String], available: &[String]) -> Vec<String> {
+    let mut open: Vec<String> = Vec::new();
+    for tag in chosen {
+        if let Some(found) = available.iter().find(|a| same_language(a, tag)).filter(|a| !open.contains(a)) {
+            open.push(found.clone());
+        }
+    }
+    if !open.is_empty() {
+        return open;
+    }
+    for tag in system {
+        let family = language_family(tag);
+        if open.iter().any(|o| language_family(o) == family) {
+            continue;
+        }
+        let exact = available.iter().find(|a| same_language(a, tag));
+        if let Some(found) = exact.or_else(|| available.iter().find(|a| language_family(a) == family)) {
+            open.push(found.clone());
+        }
+    }
+    open
+}
+
 #[cfg(windows)]
-fn system_dictionary() -> Option<Dictionary> {
-    use windows::Win32::Globalization::{GetUserDefaultLocaleName, ISpellChecker, ISpellCheckerFactory, SpellCheckerFactory};
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
-    use windows::core::HSTRING;
+fn language_name(tag: &str) -> String {
+    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SLOCALIZEDDISPLAYNAME};
+    let mut name = [0u16; 128];
+    let len = unsafe { GetLocaleInfoEx(&windows::core::HSTRING::from(tag), LOCALE_SLOCALIZEDDISPLAYNAME, Some(&mut name)) };
+    if len > 1 { String::from_utf16_lossy(&name[..len as usize - 1]) } else { tag.to_owned() }
+}
+
+#[cfg(not(windows))]
+fn language_name(tag: &str) -> String {
+    const NAMES: [(&str, &str); 48] = [
+        ("af", "Afrikaans"), ("ar", "Arabic"), ("be", "Belarusian"), ("bg", "Bulgarian"), ("br", "Breton"), ("ca", "Catalan"), ("cs", "Czech"),
+        ("cy", "Welsh"), ("da", "Danish"), ("de", "German"), ("el", "Greek"), ("en", "English"), ("eo", "Esperanto"), ("es", "Spanish"),
+        ("et", "Estonian"), ("eu", "Basque"), ("fa", "Persian"), ("fi", "Finnish"), ("fr", "French"), ("ga", "Irish"), ("gd", "Scottish Gaelic"),
+        ("gl", "Galician"), ("he", "Hebrew"), ("hi", "Hindi"), ("hr", "Croatian"), ("hu", "Hungarian"), ("hy", "Armenian"), ("id", "Indonesian"),
+        ("is", "Icelandic"), ("it", "Italian"), ("ko", "Korean"), ("lt", "Lithuanian"), ("lv", "Latvian"), ("mk", "Macedonian"), ("nb", "Norwegian Bokm\u{e5}l"),
+        ("nl", "Dutch"), ("nn", "Norwegian Nynorsk"), ("pl", "Polish"), ("pt", "Portuguese"), ("ro", "Romanian"), ("ru", "Russian"), ("sk", "Slovak"),
+        ("sl", "Slovenian"), ("sq", "Albanian"), ("sr", "Serbian"), ("sv", "Swedish"), ("tr", "Turkish"), ("uk", "Ukrainian"),
+    ];
+    let family = language_family(tag);
+    let Some((_, name)) = NAMES.iter().find(|(code, _)| *code == family) else { return tag.to_owned() };
+    match tag.split_once(['-', '_']) {
+        Some((_, rest)) => format!("{name} ({})", rest.replace(['-', '_'], " ")),
+        None => (*name).to_owned(),
+    }
+}
+
+fn named_languages(tags: Vec<String>) -> Vec<(String, String)> {
+    let mut named: Vec<(String, String)> = tags.into_iter().map(|tag| (language_name(&tag), tag)).map(|(name, tag)| (tag, name)).collect();
+    named.sort_by(|a, b| (a.1.to_lowercase(), &a.0).cmp(&(b.1.to_lowercase(), &b.0)));
+    named.dedup_by(|a, b| a.0 == b.0);
+    named
+}
+
+#[cfg(windows)]
+fn system_dictionary(chosen: &[String]) -> Opened {
+    use windows::Win32::Globalization::{GetUserDefaultLocaleName, ISpellCheckerFactory, SpellCheckerFactory};
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree};
+    use windows::core::{HSTRING, PWSTR};
     static KEEP_COM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !KEEP_COM.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok()) {
-        return None;
+        return Opened::default();
     }
-    let factory: ISpellCheckerFactory = unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    let mut languages: Vec<String> = windows::System::UserProfile::GlobalizationPreferences::Languages()
+    let Ok(factory) = (unsafe { CoCreateInstance::<_, ISpellCheckerFactory>(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER) }) else { return Opened::default() };
+    let mut available = Vec::new();
+    if let Ok(list) = unsafe { factory.SupportedLanguages() } {
+        loop {
+            let mut next = [PWSTR::null()];
+            let mut got = 0;
+            let _ = unsafe { list.Next(&mut next, Some(&mut got)) };
+            if got == 0 || next[0].is_null() {
+                break;
+            }
+            if let Ok(tag) = unsafe { next[0].to_string() } {
+                available.push(tag);
+            }
+            unsafe { CoTaskMemFree(Some(next[0].0 as *const _)) };
+        }
+    }
+    let mut system: Vec<String> = windows::System::UserProfile::GlobalizationPreferences::Languages()
         .map(|all| all.into_iter().map(|l| l.to_string()).collect())
         .unwrap_or_default();
     let mut name = [0u16; 85];
     let len = unsafe { GetUserDefaultLocaleName(&mut name) };
     if len > 1 {
-        languages.push(String::from_utf16_lossy(&name[..len as usize - 1]));
+        system.push(String::from_utf16_lossy(&name[..len as usize - 1]));
     }
-    let family = |tag: &str| tag.split('-').next().unwrap_or_default().to_lowercase();
-    let mut have: Vec<String> = Vec::new();
-    let mut checkers: Vec<ISpellChecker> = Vec::new();
-    for tag in languages {
-        let wide = HSTRING::from(tag.as_str());
-        if have.contains(&family(&tag)) || !unsafe { factory.IsSupported(&wide) }.is_ok_and(|yes| yes.as_bool()) {
-            continue;
-        }
-        if let Ok(checker) = unsafe { factory.CreateSpellChecker(&wide) } {
-            have.push(family(&tag));
+    let mut checkers = Vec::new();
+    let mut alphabets = Vec::new();
+    for tag in languages_to_open(chosen, &system, &available) {
+        if let Ok(checker) = unsafe { factory.CreateSpellChecker(&HSTRING::from(tag.as_str())) } {
+            alphabets.push(alphabet_of_language(&tag));
             checkers.push(checker);
         }
     }
-    if checkers.is_empty() {
-        return None;
-    }
-    Some(Box::new(WindowsSpelling(checkers)))
+    let dictionary = (!checkers.is_empty()).then(|| Box::new(WindowsSpelling(checkers, alphabets)) as Dictionary);
+    Opened { dictionary, languages: named_languages(available) }
 }
 
 #[cfg(windows)]
-struct WindowsSpelling(Vec<windows::Win32::Globalization::ISpellChecker>);
+struct WindowsSpelling(Vec<windows::Win32::Globalization::ISpellChecker>, Vec<Alphabet>);
 
 #[cfg(windows)]
 impl Spelling for WindowsSpelling {
+    fn reads(&self, alphabet: Alphabet) -> bool {
+        self.1.contains(&alphabet)
+    }
+
     fn right(&self, word: &str) -> bool {
         let wide = windows::core::HSTRING::from(word);
         self.0.iter().any(|checker| {
@@ -6888,8 +7152,9 @@ impl Spelling for WindowsSpelling {
 
     fn suggest(&self, word: &str) -> Vec<String> {
         let wide = windows::core::HSTRING::from(word);
-        let mut out = Vec::new();
+        let mut lists = Vec::new();
         for checker in &self.0 {
+            let mut out = Vec::new();
             let Ok(list) = (unsafe { checker.Suggest(&wide) }) else { continue };
             for _ in 0..SUGGESTIONS {
                 let mut next = [windows::core::PWSTR::null()];
@@ -6903,87 +7168,196 @@ impl Spelling for WindowsSpelling {
                 }
                 unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(next[0].0 as *const _)) };
             }
+            lists.push(out);
         }
-        out
+        take_turns(lists)
     }
 }
 
 #[cfg(target_os = "macos")]
-fn system_dictionary() -> Option<Dictionary> {
-    use objc2_app_kit::NSSpellChecker;
-    Some(Box::new(MacSpelling(objc2::rc::autoreleasepool(|_| NSSpellChecker::sharedSpellChecker()))))
+fn system_dictionary(chosen: &[String]) -> Opened {
+    objc2::rc::autoreleasepool(|_| {
+        let checker = objc2_app_kit::NSSpellChecker::sharedSpellChecker();
+        let available: Vec<String> = checker.availableLanguages().iter().map(|l| l.to_string()).collect();
+        let picked = if chosen.is_empty() { Vec::new() } else { languages_to_open(chosen, &[], &available) };
+        let mut alphabets: Vec<Alphabet> = picked.iter().map(|l| alphabet_of_language(l)).collect();
+        if picked.is_empty() {
+            alphabets.push(alphabet_of_language(&checker.language().to_string()));
+            if checker.automaticallyIdentifiesLanguages() {
+                alphabets.extend(checker.userPreferredLanguages().iter().map(|l| alphabet_of_language(&l.to_string())));
+            }
+        }
+        let dictionary = Some(Box::new(MacSpelling { checker, alphabets, picked }) as Dictionary);
+        Opened { dictionary, languages: named_languages(available) }
+    })
 }
 
 #[cfg(target_os = "macos")]
-struct MacSpelling(objc2::rc::Retained<objc2_app_kit::NSSpellChecker>);
+struct MacSpelling {
+    checker: objc2::rc::Retained<objc2_app_kit::NSSpellChecker>,
+    alphabets: Vec<Alphabet>,
+    picked: Vec<String>,
+}
 
 #[cfg(target_os = "macos")]
 impl Spelling for MacSpelling {
+    fn reads(&self, alphabet: Alphabet) -> bool {
+        self.alphabets.contains(&alphabet)
+    }
+
     fn right(&self, word: &str) -> bool {
-        objc2::rc::autoreleasepool(|_| self.0.checkSpellingOfString_startingAt(&objc2_foundation::NSString::from_str(word), 0).length == 0)
+        use objc2_foundation::NSString;
+        objc2::rc::autoreleasepool(|_| {
+            let text = NSString::from_str(word);
+            if self.picked.is_empty() {
+                return self.checker.checkSpellingOfString_startingAt(&text, 0).length == 0;
+            }
+            self.picked.iter().any(|language| {
+                let language = NSString::from_str(language);
+                let found = unsafe {
+                    self.checker.checkSpellingOfString_startingAt_language_wrap_inSpellDocumentWithTag_wordCount(&text, 0, Some(&language), false, 0, std::ptr::null_mut())
+                };
+                found.length == 0
+            })
+        })
     }
 
     fn suggest(&self, word: &str) -> Vec<String> {
+        use objc2_foundation::{NSRange, NSString};
         objc2::rc::autoreleasepool(|_| {
-            let text = objc2_foundation::NSString::from_str(word);
-            let all = objc2_foundation::NSRange::new(0, text.length());
-            let list = self.0.guessesForWordRange_inString_language_inSpellDocumentWithTag(all, &text, None, 0);
-            list.map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default()
+            let text = NSString::from_str(word);
+            let all = NSRange::new(0, text.length());
+            let ask = |language: Option<&NSString>| -> Vec<String> {
+                let list = self.checker.guessesForWordRange_inString_language_inSpellDocumentWithTag(all, &text, language, 0);
+                list.map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default()
+            };
+            if self.picked.is_empty() { ask(None) } else { take_turns(self.picked.iter().map(|l| ask(Some(&NSString::from_str(l)))).collect()) }
         })
     }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn system_dictionary() -> Option<Dictionary> {
+fn system_dictionary(chosen: &[String]) -> Opened {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let locale = var("LC_ALL").or_else(|| var("LC_MESSAGES")).or_else(|| var("LANG")).unwrap_or_default();
     let mut folders: Vec<PathBuf> = var("DICPATH").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
     let home = var("XDG_DATA_HOME").map(PathBuf::from).or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".local/share")));
     folders.extend(home.map(|h| h.join("hunspell")));
     folders.extend(["/usr/share/hunspell", "/usr/local/share/hunspell", "/usr/share/myspell", "/usr/share/myspell/dicts"].map(PathBuf::from));
-    let (aff, dic) = find_dictionary(&folders, &locale)?;
-    let dictionary = spellbook::Dictionary::new(&read_dictionary(&aff)?, &read_dictionary(&dic)?).ok()?;
-    Some(Box::new(dictionary))
+    open_dictionaries(&find_dictionaries(&folders), chosen, &locale)
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-impl Spelling for spellbook::Dictionary {
-    fn right(&self, word: &str) -> bool {
-        self.check(word)
-    }
-
-    fn suggest(&self, word: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        spellbook::Dictionary::suggest(self, word, &mut out);
-        out
-    }
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn find_dictionary(folders: &[PathBuf], locale: &str) -> Option<(PathBuf, PathBuf)> {
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn system_locale(locale: &str) -> String {
     let name = locale.split(['.', '@']).next().unwrap_or_default();
-    let name = if matches!(name, "" | "C" | "POSIX") { "en_US" } else { name };
-    let family = name.split('_').next().unwrap_or_default();
-    let mut found: Vec<(bool, String, PathBuf)> = Vec::new();
+    if matches!(name, "" | "C" | "POSIX") { "en_US".to_owned() } else { name.to_owned() }
+}
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn find_dictionaries(folders: &[PathBuf]) -> std::collections::BTreeMap<String, PathBuf> {
+    let mut found = std::collections::BTreeMap::new();
     for folder in folders {
         for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let path = file.path();
-            let stem = path.file_stem().map(|s| s.to_string_lossy().replace('-', "_")).unwrap_or_default();
-            if path.extension().is_some_and(|e| e == "aff") && stem.split('_').next() == Some(family) && path.with_extension("dic").is_file() {
-                found.push((stem != name, stem, path));
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(|s| s.replace('-', "_")) else { continue };
+            if path.extension().is_some_and(|e| e == "aff") && !name.starts_with("hyph_") && path.with_extension("dic").is_file() {
+                found.entry(name).or_insert(path);
             }
         }
     }
-    found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let aff = found.into_iter().next()?.2;
-    let dic = aff.with_extension("dic");
-    Some((aff, dic))
+    found
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_dictionaries(found: &std::collections::BTreeMap<String, PathBuf>, chosen: &[String], locale: &str) -> Opened {
+    let available: Vec<String> = found.keys().cloned().collect();
+    let mut open = Vec::new();
+    for name in languages_to_open(chosen, &[system_locale(locale)], &available) {
+        let dictionary = found.get(&name).and_then(|aff| {
+            let (aff, dic) = (read_dictionary(aff)?, read_dictionary(&aff.with_extension("dic"))?);
+            unbroken(|| spellbook::Dictionary::new(&aff, &dic).ok()).flatten()
+        });
+        open.extend(dictionary.map(|d| (d, alphabet_of_language(&name))));
+    }
+    let dictionary = (!open.is_empty()).then(|| Box::new(LinuxSpelling(open)) as Dictionary);
+    Opened { dictionary, languages: named_languages(available) }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+struct LinuxSpelling(Vec<(spellbook::Dictionary, Alphabet)>);
+
+#[cfg(all(unix, not(target_os = "macos")))]
+impl Spelling for LinuxSpelling {
+    fn reads(&self, alphabet: Alphabet) -> bool {
+        self.0.iter().any(|(_, a)| *a == alphabet)
+    }
+
+    fn right(&self, word: &str) -> bool {
+        self.0.iter().any(|(d, _)| d.check(word))
+    }
+
+    fn suggest(&self, word: &str) -> Vec<String> {
+        let ask = |d: &spellbook::Dictionary| {
+            let mut out = Vec::new();
+            d.suggest(word, &mut out);
+            out
+        };
+        take_turns(self.0.iter().map(|(d, _)| ask(d)).collect())
+    }
+}
+
+fn take_turns(lists: Vec<Vec<String>>) -> Vec<String> {
+    let most = lists.iter().map(Vec::len).max().unwrap_or(0);
+    (0..most).flat_map(|n| lists.iter().filter_map(move |l| l.get(n).cloned())).collect()
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_dictionary(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     Some(String::from_utf8(bytes).unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect()))
+}
+
+fn language_picker(ui: &mut egui::Ui, open: &mut bool, chosen: &mut Vec<String>, languages: &[(String, String)], more: &mut bool) -> bool {
+    let system = if cfg!(windows) { "Match Windows" } else { "Match system" };
+    let known: Vec<&str> = languages.iter().filter(|(tag, _)| chosen.iter().any(|c| same_language(c, tag))).map(|(_, name)| name.as_str()).collect();
+    let current = match known[..] {
+        [] => system.to_owned(),
+        [one] => one.to_owned(),
+        _ => format!("{} languages", known.len()),
+    };
+    let was_open = *open;
+    dropdown_row(ui, "Spelling", open, &current, None);
+    if !*open {
+        return false;
+    }
+    let mut changed = false;
+    let p = palette(ui.ctx().theme());
+    let boxed = egui::Frame::new().fill(p.bar).stroke(Stroke::new(1.0, p.text_dim.gamma_multiply(0.35))).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 6)).outer_margin(egui::Margin { left: 6, right: 0, top: 2, bottom: 4 });
+    let shown = boxed.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let mut matching = known.is_empty();
+        if ui.checkbox(&mut matching, system).on_hover_cursor(egui::CursorIcon::PointingHand).changed() && !known.is_empty() {
+            chosen.clear();
+            changed = true;
+        }
+        ui.spacing_mut().scroll = egui::style::ScrollStyle { bar_width: 6.0, bar_inner_margin: 4.0, bar_outer_margin: 0.0, handle_min_length: 24.0, foreground_color: true, ..egui::style::ScrollStyle::solid() };
+        egui::ScrollArea::vertical().id_salt("languages").max_height(LANGUAGES_HEIGHT).min_scrolled_height(LANGUAGES_HEIGHT).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (tag, name) in languages {
+                let mut on = chosen.iter().any(|c| same_language(c, tag));
+                if ui.checkbox(&mut on, name).on_hover_cursor(egui::CursorIcon::PointingHand).changed() {
+                    if on { chosen.push(tag.clone()) } else { chosen.retain(|c| !same_language(c, tag)) }
+                    changed = true;
+                }
+            }
+        });
+        ui.separator();
+        *more = menu_item(ui, "Get more languages\u{2026}", "").clicked();
+    });
+    if !was_open {
+        ui.scroll_to_rect(shown.response.rect, None);
+    }
+    changed
 }
 
 fn spell_menu(ctx: &egui::Context, id: egui::Id, layer: egui::LayerId, menu: &mut SpellMenu) -> Option<SpellPick> {
@@ -7017,6 +7391,9 @@ fn spell_menu(ctx: &egui::Context, id: egui::Id, layer: egui::LayerId, menu: &mu
 fn paint_squiggle(painter: &egui::Painter, g: &egui::Galley, origin: egui::Pos2, a: usize, z: usize, color: Color32) {
     each_span(g, a, z, 0.0, |rect| {
         let rect = rect.translate(origin.to_vec2());
+        if !painter.clip_rect().intersects(rect) {
+            return;
+        }
         let y = rect.bottom() - 2.0;
         let mut points = Vec::new();
         let mut x = rect.left();
@@ -7464,10 +7841,6 @@ fn draw_arrow(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
     painter.line_segment([c + Vec2::new(r * 0.2, r * 0.8), c + Vec2::new(r, 0.0)], s);
 }
 
-fn window_edge(ctx: &egui::Context) -> f32 {
-    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) { 0.0 } else { 1.0 }
-}
-
 fn float_box(ctx: &egui::Context, id: &str, bottom: f32, shift: Vec2, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
     egui::Area::new(egui::Id::unique(id))
         .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-FLOAT_GAP, -bottom) - shift)
@@ -7570,7 +7943,7 @@ fn tidy_leftovers() {
         if !old(&entry) {
             continue;
         }
-        if name.starts_with("session.tmp") {
+        if ["session.tmp", "settings.tmp", "dictionary.tmp"].iter().any(|t| name.starts_with(t)) {
             let _ = std::fs::remove_file(entry.path());
         } else if name.starts_with("saving-") && name.ends_with(".tmp") {
             let dir = recovered_dir();
@@ -7924,6 +8297,7 @@ struct Settings {
     font_size: u32,
     show_whitespace: bool,
     spell_check: bool,
+    spell_languages: Vec<String>,
     auto_save: bool,
     close_with_last_tab: bool,
     tab_size: u32,
@@ -7947,7 +8321,8 @@ impl Default for Settings {
             theme: egui::ThemePreference::System,
             font_size: EDITOR_FONT_SIZE,
             show_whitespace: false,
-            spell_check: false,
+            spell_check: true,
+            spell_languages: Vec::new(),
             auto_save: false,
             close_with_last_tab: false,
             tab_size: TAB_SIZE,
@@ -7993,6 +8368,7 @@ impl Settings {
                     "line_wrap" => settings.line_wrap = on,
                     "show_whitespace" => settings.show_whitespace = on,
                     "spell_check" => settings.spell_check = on,
+                    "spell_languages" => settings.spell_languages = value.split(',').map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect(),
                     "auto_save" => settings.auto_save = on,
                     "close_with_last_tab" => settings.close_with_last_tab = on,
                     "status_bar" => settings.status_bar = on,
@@ -8034,7 +8410,7 @@ impl Settings {
         write_private(
             &Self::path(),
             format!(
-                "{window}line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\nauto_save={}\ntab_size={}\nscheme={}\nstatus_bar={}\nmatch_case={}\nclose_with_last_tab={}\nspell_check={}\n",
+                "{window}line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\nauto_save={}\ntab_size={}\nscheme={}\nstatus_bar={}\nmatch_case={}\nclose_with_last_tab={}\nspell_check={}\nspell_languages={}\n",
                 on_off(self.line_numbers),
                 on_off(self.line_wrap),
                 on_off(self.update_check),
@@ -8054,7 +8430,8 @@ impl Settings {
                 on_off(self.status_bar),
                 on_off(self.match_case),
                 on_off(self.close_with_last_tab),
-                on_off(self.spell_check)
+                on_off(self.spell_check),
+                self.spell_languages.join(",")
             )
             .as_bytes(),
         )
@@ -8683,6 +9060,36 @@ fn draw_cross(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
     painter.line_segment([c + Vec2::new(-r, r), c + Vec2::new(r, -r)], s);
 }
 
+fn dropdown_row(ui: &mut egui::Ui, label: &str, open: &mut bool, current: &str, fixed: Option<&str>) {
+    let sense = if fixed.is_some() { egui::Sense::hover() } else { egui::Sense::click() };
+    let (row_rect, row) = ui.allocate_exact_size(egui::vec2(210.0, 28.0), sense);
+    let text_color = ui.visuals().text_color();
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    if fixed.is_none() && row.hovered() {
+        ui.painter().rect_filled(row_rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let label_right = ui.painter().text(row_rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), text_color).right();
+    if let Some(note) = fixed {
+        *open = false;
+        ui.painter().text(row_rect.right_center() - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, note, font, text_color.gamma_multiply(0.5));
+        return;
+    }
+    let arrow_c = row_rect.right_center() - egui::vec2(12.0, 0.0);
+    let arrow = if *open {
+        vec![arrow_c + egui::vec2(-4.0, 2.5), arrow_c + egui::vec2(4.0, 2.5), arrow_c + egui::vec2(0.0, -2.5)]
+    } else {
+        vec![arrow_c + egui::vec2(-4.0, -2.5), arrow_c + egui::vec2(4.0, -2.5), arrow_c + egui::vec2(0.0, 2.5)]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(arrow, text_color, Stroke::NONE));
+    let mut job = egui::text::LayoutJob::simple_singleline(current.to_owned(), font, text_color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((arrow_c.x - 12.0 - label_right - 10.0).max(0.0));
+    let text = ui.painter().layout_job(job);
+    ui.painter().galley(egui::pos2(arrow_c.x - 12.0 - text.size().x, arrow_c.y - text.size().y / 2.0), text, text_color);
+    if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        *open = !*open;
+    }
+}
+
 fn dropdown<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     label: &str,
@@ -8692,31 +9099,8 @@ fn dropdown<T: Copy + PartialEq>(
     fixed: Option<&str>,
 ) -> bool {
     let mut changed = false;
-    let sense = if fixed.is_some() { egui::Sense::hover() } else { egui::Sense::click() };
-    let (row_rect, row) = ui.allocate_exact_size(egui::vec2(210.0, 28.0), sense);
-    let text_color = ui.visuals().text_color();
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    if fixed.is_none() && row.hovered() {
-        ui.painter().rect_filled(row_rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
-    }
-    ui.painter().text(row_rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), text_color);
-    if let Some(note) = fixed {
-        *open = false;
-        ui.painter().text(row_rect.right_center() - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, note, font, text_color.gamma_multiply(0.5));
-        return false;
-    }
     let current = options.iter().find(|(v, _)| *v == *value).map_or("", |(_, n)| *n);
-    let arrow_c = row_rect.right_center() - egui::vec2(12.0, 0.0);
-    let arrow = if *open {
-        vec![arrow_c + egui::vec2(-4.0, 2.5), arrow_c + egui::vec2(4.0, 2.5), arrow_c + egui::vec2(0.0, -2.5)]
-    } else {
-        vec![arrow_c + egui::vec2(-4.0, -2.5), arrow_c + egui::vec2(4.0, -2.5), arrow_c + egui::vec2(0.0, 2.5)]
-    };
-    ui.painter().add(egui::Shape::convex_polygon(arrow, text_color, Stroke::NONE));
-    ui.painter().text(arrow_c - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, current, font, text_color);
-    if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        *open = !*open;
-    }
+    dropdown_row(ui, label, open, current, fixed);
     if *open {
         for (choice, name) in options {
             let picked = *value == *choice;
@@ -11605,6 +11989,10 @@ mod tests {
         out
     }
 
+    fn opened(d: impl Spelling + 'static) -> Opened {
+        Opened { dictionary: Some(Box::new(d)), languages: Vec::new() }
+    }
+
     struct Fake;
 
     impl Spelling for Fake {
@@ -11622,7 +12010,7 @@ mod tests {
         app.docs[0].text = text.into();
         let mut screen = Screen::new(&mut app);
         app.settings.spell_check = true;
-        app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || Some(Box::new(Fake))));
+        app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || opened(Fake)));
         screen.settle(&mut app);
         (app, screen)
     }
@@ -11673,12 +12061,259 @@ mod tests {
     }
 
     #[test]
+    fn a_long_scroll_never_builds_up_a_backlog_of_words() {
+        let ctx = egui::Context::default();
+        struct Slow;
+        impl Spelling for Slow {
+            fn right(&self, _: &str) -> bool {
+                let begun = std::time::Instant::now();
+                while begun.elapsed().as_micros() < 50 {}
+                false
+            }
+            fn suggest(&self, _: &str) -> Vec<String> {
+                Vec::new()
+            }
+        }
+        let mut speller = Speller::start(&ctx, Default::default(), || opened(Slow));
+        let mut asked = 0;
+        for page in 0..200 {
+            let mut new = Vec::new();
+            for n in 0..2000 {
+                speller.wrong(&format!("word{page}x{n}"), &mut new);
+            }
+            asked += new.len();
+            speller.send(new, egui::ViewportId::ROOT);
+            speller.collect();
+        }
+        assert!(asked < 100_000, "{asked} words were queued");
+        let begun = std::time::Instant::now();
+        loop {
+            speller.collect();
+            let mut new = Vec::new();
+            if speller.wrong("last", &mut new) {
+                break;
+            }
+            speller.send(new, egui::ViewportId::ROOT);
+            assert!(begun.elapsed().as_secs_f32() < 2.0, "the words on screen wait behind ones scrolled past");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_dictionary_that_fails_on_one_word_carries_on_with_the_rest() {
+        let ctx = egui::Context::default();
+        struct Faulty;
+        impl Spelling for Faulty {
+            fn right(&self, word: &str) -> bool {
+                assert!(word != "boom", "made to fail");
+                word != "wrnog"
+            }
+            fn suggest(&self, _: &str) -> Vec<String> {
+                panic!("made to fail")
+            }
+        }
+        let mut speller = Speller::start(&ctx, Default::default(), || opened(Faulty));
+        speller.send(vec!["boom".to_owned(), "fine".to_owned()], egui::ViewportId::ROOT);
+        speller.ask.send((SpellAsk::Suggest("wrnog".to_owned()), egui::ViewportId::ROOT)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (_, _, guesses) = speller.collect();
+        assert!(guesses.is_some_and(|g| !g.good && g.list.is_empty()), "the menu should still offer Add to dictionary");
+        speller.send(vec!["wrnog".to_owned()], egui::ViewportId::ROOT);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        speller.collect();
+        assert!(speller.wrong("wrnog", &mut Vec::new()), "one failure stopped spell check for good");
+        assert!(!speller.wrong("boom", &mut Vec::new()));
+    }
+
+    #[test]
+    fn a_dictionary_file_edited_by_hand_is_never_damaged() {
+        sandbox("spell-own-file");
+        std::fs::write(own_words_path(), b"\xEF\xBB\xBFfirst\r\nsecond\r\n").unwrap();
+        let words = own_words().unwrap();
+        assert!(words.contains("first") && words.contains("second"), "{words:?}");
+        keep_own_word("third").unwrap();
+        assert_eq!(std::fs::read_to_string(own_words_path()).unwrap(), "first\nsecond\nthird\n");
+        std::fs::write(own_words_path(), b"caf\xE9\nplain\n").unwrap();
+        assert!(keep_own_word("new").is_err(), "letters it can't read would be lost");
+        assert_eq!(std::fs::read(own_words_path()).unwrap(), b"caf\xE9\nplain\n");
+    }
+
+    #[test]
+    fn the_system_language_is_the_default_and_chosen_ones_win() {
+        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let have = list(&["de-DE", "en-GB", "en-US", "fr-FR", "ru"]);
+        assert_eq!(languages_to_open(&[], &list(&["en-GB"]), &have), ["en-GB"]);
+        assert_eq!(languages_to_open(&[], &list(&["en-US", "fr-FR", "en-GB"]), &have), ["en-US", "fr-FR"], "one of each language, in the system's order");
+        assert_eq!(languages_to_open(&[], &list(&["en-NL", "ru-RU"]), &have), ["en-GB", "ru"], "the nearest kind when that one isn't there");
+        assert_eq!(languages_to_open(&list(&["fr_FR", "DE-de", "fr-FR"]), &list(&["en-GB"]), &have), ["fr-FR", "de-DE"]);
+        assert_eq!(languages_to_open(&list(&["en-GB", "en-US"]), &[], &have), ["en-GB", "en-US"], "both kinds of English if asked for");
+        assert_eq!(languages_to_open(&list(&["xx"]), &list(&["en-GB"]), &have), ["en-GB"], "a chosen language that has gone falls back to the system's");
+        assert!(languages_to_open(&[], &list(&["ja"]), &have).is_empty());
+        assert_eq!(system_locale("en_GB.UTF-8"), "en_GB");
+        assert_eq!(system_locale("C.UTF-8"), "en_US");
+        assert_eq!(take_turns(vec![list(&["a", "b", "c"]), list(&["x"])]), ["a", "x", "b", "c"]);
+        assert_eq!(alphabet_of_language("sr_Latn"), Alphabet::Latin);
+        assert_eq!(alphabet_of_language("ru_RU"), Alphabet::Cyrillic);
+    }
+
+    #[test]
+    fn languages_are_picked_from_the_menu() {
+        sandbox("spell-menu-languages");
+        let mut app = app(Vec::new(), true);
+        app.settings.spell_check = true;
+        let list = [("aa", "First"), ("bb", "Second")].map(|(t, n)| (t.to_owned(), n.to_owned())).to_vec();
+        app.languages = list.clone();
+        let mut screen = Screen::new(&mut app);
+        screen.click(&mut app, 20.0, 20.0);
+        let mut open_at = 0.0;
+        for y in (380..460).step_by(6) {
+            screen.click(&mut app, 60.0, y as f32);
+            if app.w.languages_open {
+                open_at = y as f32;
+                break;
+            }
+            app.settings.spell_check = true;
+        }
+        assert!(app.w.languages_open, "the list never opened");
+        app.newer_speller = None;
+        app.languages = list.clone();
+        screen.settle(&mut app);
+        let mut seen = Vec::new();
+        for y in (open_at as i32 - 40..open_at as i32 + 190).step_by(6) {
+            app.newer_speller = None;
+            app.languages = list.clone();
+            app.w.languages_open = true;
+            app.settings.spell_check = true;
+            screen.click(&mut app, 60.0, y as f32);
+            if !seen.contains(&app.settings.spell_languages) {
+                seen.push(app.settings.spell_languages.clone());
+            }
+        }
+        assert!(seen.iter().any(|s| s.contains(&"aa".to_owned())) && seen.iter().any(|s| s.contains(&"bb".to_owned())), "{seen:?}");
+        assert!(app.languages_sought, "the link for more languages did nothing");
+        let kept = Settings::load().spell_languages;
+        assert_eq!(kept, app.settings.spell_languages, "the choice wasn't saved");
+    }
+
+    #[test]
+    fn a_language_added_while_stillpad_is_open_appears() {
+        sandbox("spell-new-language");
+        let (mut app, mut screen) = spell_app("wrnog right");
+        app.languages = vec![("old".to_owned(), "old".to_owned())];
+        let with = |tags: &'static [&'static str]| move || Opened { dictionary: Some(Box::new(Fake)), languages: tags.iter().map(|t| (t.to_string(), t.to_string())).collect() };
+        let wait = |app: &mut Stillpad, screen: &mut Screen| {
+            for _ in 0..100 {
+                screen.show(app, Vec::new(), Modifiers::NONE);
+                if app.newer_speller.is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(app.newer_speller.is_none(), "it's still looking");
+            screen.settle(app);
+        };
+        app.speller.as_mut().unwrap().known.insert("kept".to_owned(), Some(true));
+        app.newer_speller = Some(Speller::start(&screen.ctx, Default::default(), with(&["old"])));
+        wait(&mut app, &mut screen);
+        assert!(app.speller.as_ref().unwrap().known.contains_key("kept"), "nothing new, so nothing should be checked again");
+        app.newer_speller = Some(Speller::start(&screen.ctx, Default::default(), with(&["new", "old"])));
+        wait(&mut app, &mut screen);
+        assert_eq!(app.languages.len(), 2, "the new language isn't in the list");
+        app.more_languages();
+        screen.show(&mut app, vec![egui::Event::WindowFocused(true)], Modifiers::NONE);
+        assert!(app.newer_speller.is_some(), "coming back from the system's settings should look again");
+    }
+
+    #[test]
+    fn hunspell_dictionaries_are_found_once_each() {
+        let dir = sandbox("spell-folders");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for (folder, name) in [(&a, "en_GB"), (&b, "en_GB"), (&b, "de-DE"), (&b, "hyph_de")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join(format!("{name}.aff")), "SET UTF-8\n").unwrap();
+            std::fs::write(folder.join(format!("{name}.dic")), "1\nhello\n").unwrap();
+        }
+        std::fs::write(b.join("fr_FR.aff"), "SET UTF-8\n").unwrap();
+        let found = find_dictionaries(&[dir.join("missing"), a.clone(), b]);
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["de_DE", "en_GB"]);
+        assert_eq!(found["en_GB"], a.join("en_GB.aff"), "the user's own folder comes first");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn hunspell_dictionaries_check_and_suggest() {
+        let dir = sandbox("spell-hunspell");
+        std::fs::write(dir.join("en_GB.aff"), "SET UTF-8\nTRY esianrtolcdugmphbyfvkwz\nSFX S Y 1\nSFX S 0 s .\n").unwrap();
+        std::fs::write(dir.join("en_GB.dic"), "2\nworld/S\nhello\n").unwrap();
+        std::fs::write(dir.join("fr_FR.aff"), "SET ISO8859-1\n").unwrap();
+        std::fs::write(dir.join("fr_FR.dic"), b"1\n\xE9t\xE9\n").unwrap();
+        std::fs::write(dir.join("xx.aff"), [0xFF, 0x00, 0xFE]).unwrap();
+        std::fs::write(dir.join("xx.dic"), [0xFF; 40]).unwrap();
+        let found = find_dictionaries(&[dir]);
+        let right = |o: &Opened, w: &str| spelled_right(w, &Default::default(), o.dictionary.as_deref().unwrap());
+        let english = open_dictionaries(&found, &[], "en_GB.UTF-8");
+        assert_eq!(english.languages.len(), 3);
+        assert!(right(&english, "worlds") && right(&english, "Hello") && !right(&english, "wrold") && !right(&english, "\u{e9}t\u{e9}"));
+        assert!(suggestions("wrold", english.dictionary.as_deref().unwrap()).contains(&"world".to_owned()));
+        let both = open_dictionaries(&found, &["en_GB".to_owned(), "fr-FR".to_owned()], "");
+        assert!(right(&both, "hello") && right(&both, "\u{e9}t\u{e9}") && !right(&both, "wrold"));
+        open_dictionaries(&found, &["xx".to_owned()], "");
+        assert!(open_dictionaries(&found, &[], "ja_JP.UTF-8").dictionary.is_none());
+    }
+
+    #[test]
+    fn chosen_languages_are_kept_and_odd_ones_do_no_harm() {
+        sandbox("spell-languages");
+        let mut settings = Settings::load();
+        assert!(settings.spell_languages.is_empty());
+        settings.spell_languages = vec!["en-GB".to_owned(), "fr-FR".to_owned()];
+        settings.save().unwrap();
+        assert_eq!(Settings::load().spell_languages, ["en-GB", "fr-FR"]);
+        std::fs::write(Settings::path(), "spell_languages= ,, xx-\u{1F600} ,\n").unwrap();
+        let odd = Settings::load().spell_languages;
+        assert_eq!(odd, ["xx-\u{1F600}"]);
+        system_dictionary(&odd);
+        system_dictionary(&["".to_owned(), "a".repeat(500)]);
+    }
+
+    #[test]
+    fn words_that_no_dictionary_here_could_know_are_left_alone() {
+        assert_eq!(found_words("cafe\u{301} co\u{ad}operate zero\u{200b}width fine"), ["fine"]);
+        #[cfg(windows)]
+        if let Some(d) = system_dictionary(&[]).dictionary {
+            let english = !d.right("\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442}");
+            if english {
+                assert!(spelled_right("\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442}", &Default::default(), d.as_ref()), "every Russian word would be red");
+                assert!(spelled_right("\u{3b3}\u{3b5}\u{3b9}\u{3b1}", &Default::default(), d.as_ref()), "every Greek word would be red");
+                assert!(!spelled_right("wrold", &Default::default(), d.as_ref()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_still_waiting_for_suggestions_goes_when_the_tab_does() {
+        sandbox("spell-menu-tab");
+        let mut app = three_tabs();
+        app.settings.spell_check = true;
+        app.active = 0;
+        let mut screen = Screen::new(&mut app);
+        let doc = &app.docs[0];
+        app.w.spell_menu = Some(SpellMenu { doc: doc.id, version: doc.text.version(), start: 0, word: "one".to_owned(), pos: egui::pos2(100.0, 100.0), guesses: None, opening: false });
+        screen.show(&mut app, Vec::new(), Modifiers::NONE);
+        assert!(app.w.spell_menu.is_some());
+        app.active = 1;
+        app.sync_panes();
+        screen.settle(&mut app);
+        assert!(app.w.spell_menu.is_none(), "it would open by itself on coming back");
+    }
+
+    #[test]
     fn a_right_click_waits_for_a_slow_dictionary() {
         sandbox("spell-slow");
         let (mut app, mut screen) = spell_app("wrnog right");
         app.speller = Some(Speller::start(&screen.ctx, Default::default(), || {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            Some(Box::new(Fake))
+            opened(Fake)
         }));
         assert!(!right_click(&mut screen, &mut app, 30.0, 60.0), "the dictionary isn't open yet");
         for _ in 0..100 {
@@ -11704,7 +12339,7 @@ mod tests {
         assert!(squiggles_reach(&mut screen, &mut app, 1), "only the other word should still be marked");
         assert_eq!(std::fs::read_to_string(own_words_path()).unwrap(), "wrnone\n");
         assert_eq!(app.docs[0].text, "wrnone Wrnone wrnone\u{2019}s wrnog");
-        app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || Some(Box::new(Fake))));
+        app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || opened(Fake)));
         assert!(squiggles_reach(&mut screen, &mut app, 1), "the added word was forgotten");
         keep_own_word("another").unwrap();
         assert_eq!(std::fs::read_to_string(own_words_path()).unwrap(), "another\nwrnone\n");
@@ -11757,15 +12392,15 @@ mod tests {
         std::fs::write(&f, "some text").unwrap();
         let mut app = app(vec![f], true);
         let mut screen = Screen::new(&mut app);
-        assert!(!app.settings.spell_check, "spell check should start off");
+        assert!(app.settings.spell_check && app.speller.is_some(), "spell check should start on");
         screen.press(&mut app, Modifiers::NONE, Key::F7);
-        assert!(!app.settings.spell_check, "F7 alone should do nothing");
-        screen.press(&mut app, Modifiers::SHIFT, Key::F7);
-        assert!(app.settings.spell_check && app.speller.is_some());
-        assert!(Settings::load().spell_check, "the setting wasn't kept");
+        assert!(app.settings.spell_check, "F7 alone should do nothing");
         screen.press(&mut app, Modifiers::SHIFT, Key::F7);
         assert!(!app.settings.spell_check && app.speller.is_none(), "the dictionary stayed in memory");
-        assert!(!Settings::load().spell_check);
+        assert!(!Settings::load().spell_check, "turning it off wasn't kept");
+        screen.press(&mut app, Modifiers::SHIFT, Key::F7);
+        assert!(app.settings.spell_check && app.speller.is_some());
+        assert!(Settings::load().spell_check);
         assert_eq!(app.docs[0].text, "some text");
         assert!(!app.docs[0].dirty());
     }
@@ -11775,10 +12410,11 @@ mod tests {
         sandbox("spell-marks");
         let mut app = app(Vec::new(), true);
         app.docs[0].text = "wrnog right wrnog\nright".into();
+        app.settings.spell_check = false;
         let mut screen = Screen::new(&mut app);
         assert_eq!(squiggles(&mut screen, &mut app), 0, "squiggles with spell check off");
         app.settings.spell_check = true;
-        app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || Some(Box::new(Fake))));
+        app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || opened(Fake)));
         assert!(squiggles_reach(&mut screen, &mut app, 2), "both wrong words should be marked");
         screen.click(&mut app, 500.0, 300.0);
         screen.show(&mut app, vec![egui::Event::Text(" wrnx".into())], Modifiers::NONE);
@@ -11801,7 +12437,7 @@ mod tests {
         app.settings.spell_check = true;
         for asked in [false, true] {
             app.spell_asked = asked;
-            app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), || None));
+            app.speller = Some(Speller::start(&screen.ctx, own_words().unwrap(), Opened::default));
             for _ in 0..30 {
                 screen.show(&mut app, Vec::new(), Modifiers::NONE);
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -11814,7 +12450,7 @@ mod tests {
     fn turning_spell_check_on_and_off_again_and_again_is_safe() {
         let ctx = egui::Context::default();
         for round in 0..40 {
-            let mut speller = Speller::start(&ctx, Default::default(), system_dictionary);
+            let mut speller = Speller::start(&ctx, Default::default(), || system_dictionary(&[]));
             speller.send(vec!["hello".to_owned(), "wrold".to_owned()], egui::ViewportId::ROOT);
             let mut answered = false;
             for _ in 0..500 {
@@ -11838,7 +12474,7 @@ mod tests {
                 scope.spawn(move || {
                     let ctx = egui::Context::default();
                     for round in 0..60u64 {
-                        let speller = Speller::start(&ctx, Default::default(), system_dictionary);
+                        let speller = Speller::start(&ctx, Default::default(), || system_dictionary(&[]));
                         speller.send(vec!["hello".to_owned(), "wrold".to_owned()], egui::ViewportId::ROOT);
                         std::thread::sleep(std::time::Duration::from_micros((lane * 977 + round * 613) % 9000));
                     }
@@ -11850,7 +12486,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_windows_dictionary_knows_right_from_wrong() {
-        let Some(right) = system_dictionary() else { return };
+        let Some(right) = system_dictionary(&[]).dictionary else { return };
         let spelled_right = |w: &str, d: &Dictionary| spelled_right(w, &Default::default(), d.as_ref());
         assert!(suggestions("wrold", right.as_ref()).contains(&"world".to_owned()));
         assert!(suggestions("dosn\u{2019}t", right.as_ref()).contains(&"doesn\u{2019}t".to_owned()));
@@ -13458,6 +14094,45 @@ mod tests {
     }
 
     #[test]
+    fn letting_go_of_a_tab_that_just_closed_opens_no_empty_window() {
+        sandbox("drag-closed");
+        let mut app = three_tabs();
+        let ctx = egui::Context::default();
+        let gone = app.docs[1].id;
+        app.sync_panes();
+        app.remove_tab(1);
+        app.w.dragging = Some((gone, true));
+        let pos = egui::pos2(-300.0, 900.0);
+        let up = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        let down = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let input = egui::RawInput { events: vec![egui::Event::PointerMoved(pos), down, up], ..Default::default() };
+        ctx.run_ui(input, |ui| app.handle_drag(ui.ctx())).textures_delta.clear();
+        assert!(app.w.dragging.is_none());
+        assert!(app.others.is_empty(), "an empty window opened");
+        sound(&app);
+    }
+
+    #[test]
+    fn dragging_a_tab_over_a_window_with_no_size_never_breaks() {
+        sandbox("drag-tiny");
+        let mut app = three_tabs();
+        app.sync_panes();
+        let id = app.docs[0].id;
+        for size in [Vec2::ZERO, Vec2::new(300.0, 1.0), Vec2::new(1.0, 300.0), Vec2::new(0.0, 40.0)] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                assert_eq!(ui.ctx().content_rect().size(), size);
+                for pos in [egui::pos2(-3.0, -3.0), egui::pos2(5.0, 2.0), egui::pos2(2.0, 5.0)] {
+                    app.drop_for(ui.ctx(), pos, id);
+                }
+            })
+            .textures_delta
+            .clear();
+        }
+    }
+
+    #[test]
     fn dragging_a_tab_onto_the_text_splits_it() {
         sandbox("split-drag");
         let mut app = three_tabs();
@@ -13598,7 +14273,10 @@ mod tests {
     }
 
     #[test]
-    fn random_use_with_numbers_never_breaks() { random_use("random-use", 0x1234_5678_9ABC_DEF1); }
+    fn random_use_with_numbers_never_breaks() {
+        let seed = std::env::var("STILLPAD_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x1234_5678_9ABC_DEF1);
+        random_use("random-use", seed);
+    }
 
     fn random_use(name: &str, mut seed: u64) {
         let (mut app, mut screen) = split_numbers(name);
@@ -13615,7 +14293,11 @@ mod tests {
                 app.settings.line_wrap = roll(2) == 0;
                 app.settings.status_bar = roll(2) == 0;
                 app.settings.show_whitespace = roll(2) == 0;
-                app.settings.spell_check = roll(2) == 0;
+                app.settings.spell_check = roll(4) > 0;
+                if roll(8) == 0 {
+                    app.settings.spell_languages = [Vec::new(), vec!["en-US".to_owned()], vec!["xx".to_owned()]][roll(3)].clone();
+                    app.spell_check_changed();
+                }
                 let i = roll(app.docs.len());
                 let lines = [0, 8, 9, 98, 99, 9_999, 100_000][roll(7)];
                 app.docs[i].text = format!("{}{}", "ab c\t\u{1F600}\n".repeat(lines), "word ".repeat(roll(3) * 900)).as_str().into();
@@ -13638,7 +14320,11 @@ mod tests {
             }
             let size = Vec2::new([1.0, 60.0, 420.0, 960.0][roll(4)], [1.0, 45.0, 260.0, 640.0][roll(4)]);
             let pos = egui::pos2(roll(960) as f32, roll(640) as f32 + 42.0);
-            let events = match roll(5) {
+            let click = |button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            let events = match roll(8) {
+                5 => vec![egui::Event::PointerMoved(pos), click(egui::PointerButton::Secondary, true), click(egui::PointerButton::Secondary, false)],
+                6 => vec![egui::Event::PointerMoved(pos), click(egui::PointerButton::Primary, true), click(egui::PointerButton::Primary, false)],
+                7 => vec![egui::Event::Text([" wrnog ", "teh", "\u{2019}s ", "-"][roll(4)].into())],
                 0 => vec![egui::Event::Text("x".into())],
                 1 => vec![egui::Event::Key { key: [Key::Enter, Key::PageDown, Key::ArrowUp, Key::ArrowDown, Key::End, Key::Backspace][roll(6)], physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
                 2 => vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
