@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0 (not released yet)
+
+- Spell check: misspelled words get a red squiggle. Turn it on in the stones menu, or press Shift+F7 to switch it on and off. It uses the dictionaries already on your computer, and nothing you type is sent anywhere. The word you are typing isn't marked until you finish it.
+- Fixed Stillpad not starting on a Windows PC without Microsoft's Visual C++ files. They are now built in, so the portable copy really is one file that runs by itself.
+
 ## 0.6.0 (2026-12-22)
 
 - Split the window: drag a tab onto the text, and it opens on the half you drop it on, left, right, top or bottom. Drop more tabs to split a side again. Each side has its own tabs above it: drag tabs between them, and a side closes when its last tab does. Drag the edge between sides to resize them, or double-click it for equal halves; a line shows when the mouse is over it.

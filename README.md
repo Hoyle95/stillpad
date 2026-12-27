@@ -61,6 +61,7 @@ On Mac and Linux, Stillpad tells you when there's an update and opens the downlo
 - Opens where you left it, at the same size
 - Keeps each file's line endings
 - Find, with every match highlighted, and Go to line
+- Spell check, with a red squiggle under words that look wrong. It uses the dictionaries already on your computer, and nothing you type is sent anywhere
 - Twelve themes, light and dark
 - No title bar and one small menu: just your text
 
@@ -73,6 +74,7 @@ Click the stones at the top left. The same menu has New tab, Open, Save, Save as
 | Line numbers | Off | |
 | Line wrap | On | |
 | Show whitespace | Off | Dots for spaces, arrows for tabs |
+| Spell check | Off | Marks misspelled words, in the languages set on your computer. Skips web addresses, file paths, words in capitals and words with numbers in them. On Linux it needs a Hunspell dictionary, which most desktops already have |
 | Status bar | Off | Line and column, words and characters, text size, line endings and encoding. Click the line and column to go to a line |
 | Auto save | Off | Saves a file a second after you stop typing. Untitled tabs aren't saved to disk, but still come back when you reopen Stillpad |
 | Last tab closes Stillpad | Off | Off: closing the last tab leaves a new blank one. On: closing the last tab closes Stillpad, and it opens empty next time. With several windows open, closing a window's last tab always closes just that window |
@@ -93,6 +95,7 @@ Click the stones at the top left. The same menu has New tab, Open, Save, Save as
 | Ctrl+F | Cmd+F | Find |
 | F3, Shift+F3 | F3, Shift+F3 | Next or previous match |
 | Ctrl+G | Cmd+G | Go to line |
+| Shift+F7 | Shift+F7 | Spell check on or off |
 | Ctrl+W | Cmd+W | Close tab |
 | Ctrl+Tab, Ctrl+Shift+Tab | Ctrl+Tab, Ctrl+Shift+Tab | Next or previous tab |
 | Scroll wheel over the tabs | Scroll over the tabs | Next or previous tab |

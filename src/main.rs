@@ -2567,7 +2567,7 @@ impl Stillpad {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (self.has_dialog(), self.front, s.line_numbers, s.line_wrap, s.show_whitespace, s.status_bar, s.font_size, s.tab_size).hash(&mut h);
-            (s.scheme.key(), s.auto_save, s.close_with_last_tab, s.match_case, s.update_asked, self.downloading, &s.latest_release).hash(&mut h);
+            (s.scheme.key(), s.auto_save, s.spell_check, s.close_with_last_tab, s.match_case, s.update_asked, self.downloading, &s.latest_release).hash(&mut h);
             h.finish()
         };
         let changed = std::mem::replace(&mut self.look, look) != look;
@@ -2930,6 +2930,8 @@ struct Stillpad {
     windows_changed: bool,
     repaint_all: bool,
     look: u64,
+    speller: Option<Speller>,
+    spell_asked: bool,
 }
 
 impl Stillpad {
@@ -2986,6 +2988,8 @@ impl Stillpad {
             windows_changed: false,
             repaint_all: false,
             look: 0,
+            speller: None,
+            spell_asked: false,
         };
         if let Some(n) = notice {
             app.say(n);
@@ -4146,6 +4150,13 @@ impl Stillpad {
         } else if pressed(KeyboardShortcut::new(Modifiers::NONE, Key::F3)) {
             self.find_step(1);
         }
+        if pressed(KeyboardShortcut::new(Modifiers::SHIFT, Key::F7)) {
+            self.settings.spell_check = !self.settings.spell_check;
+            self.spell_check_changed();
+            if let Err(e) = self.settings.save() {
+                self.say(format!("Couldn't save the settings.\n\n{e}"));
+            }
+        }
         if pressed(ctrl(Key::G)) {
             self.open_goto();
         }
@@ -4185,6 +4196,24 @@ impl Stillpad {
             self.set_font_size(size + 1);
         } else if smaller {
             self.set_font_size(size.saturating_sub(1));
+        }
+    }
+
+    fn spell_check_changed(&mut self) {
+        self.speller = None;
+        self.spell_asked = self.settings.spell_check;
+    }
+
+    fn update_speller(&mut self, ctx: &egui::Context) {
+        if !self.settings.spell_check {
+            self.speller = None;
+            return;
+        }
+        let speller = self.speller.get_or_insert_with(|| Speller::start(ctx, system_dictionary));
+        let (marks, missing) = speller.collect();
+        self.repaint_all |= marks;
+        if missing && std::mem::take(&mut self.spell_asked) {
+            self.say(NO_DICTIONARY.to_owned());
         }
     }
 
@@ -4263,6 +4292,7 @@ impl Stillpad {
         let mut changed = false;
         let mut theme_changed = false;
         let mut tab_changed = false;
+        let mut spell_changed = false;
         let mut file_action = None;
         egui::Popup::menu(&icon_resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -4316,6 +4346,18 @@ impl Stillpad {
                         (&mut settings.close_with_last_tab, "Last tab closes Stillpad"),
                     ] {
                         changed |= ui.checkbox(on, label).on_hover_cursor(egui::CursorIcon::PointingHand).changed();
+                    }
+                    let spell = ui.checkbox(&mut settings.spell_check, "Spell check").on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.painter().text(
+                        egui::pos2(ui.max_rect().right() - 6.0, spell.rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        "Shift+F7",
+                        FontId::proportional(12.0),
+                        p.text_dim,
+                    );
+                    if spell.changed() {
+                        changed = true;
+                        spell_changed = true;
                     }
                     ui.separator();
                     let schemes: Vec<(Scheme, &str)> = SCHEMES.iter().map(|(s, _, n)| (*s, *n)).collect();
@@ -4396,6 +4438,9 @@ impl Stillpad {
         }
         if tab_changed {
             setup_fonts(&ctx, self.settings.tab_size);
+        }
+        if spell_changed {
+            self.spell_check_changed();
         }
         if changed {
             if let Err(e) = self.settings.save() {
@@ -4805,6 +4850,7 @@ impl Stillpad {
 
     fn editor(&mut self, ui: &mut egui::Ui, active: usize, live: bool) -> bool {
         let ctx = ui.ctx().clone();
+        self.update_speller(&ctx);
         let p = palette(ctx.theme());
         let line_numbers = self.settings.line_numbers;
         let line_wrap = self.settings.line_wrap;
@@ -5027,6 +5073,10 @@ impl Stillpad {
         let tail = lay.char_w * 0.6;
         let matches: &[(usize, usize)] = if find_open { &self.w.find_matches } else { &[] };
         let mut cursor_rect = None;
+        let mut new_words = Vec::new();
+        let typing = if focused && doc.undo.last.is_some() { Some((doc.view.cursor, doc.view.cursor)) } else { None };
+        let composing = doc.view.ime.filter(|i| i.2 == doc.text.version()).map(|(a, b, _)| (a, b));
+        let squiggle = if ctx.theme() == Theme::Dark { Color32::from_rgb(255, 99, 97) } else { Color32::from_rgb(209, 36, 47) };
         for (b, g, y) in &shown {
             let origin = egui::pos2(origin_x - doc.view.left, text_rect.top() + y);
             let seg = &doc.text[b.start..b.end];
@@ -5046,6 +5096,17 @@ impl Stillpad {
                 paint_span(&painter, g, origin, a, z, 0.0, fill);
             }
             painter.galley(origin, g.clone(), p.text);
+            if let Some(speller) = &mut self.speller {
+                let spaced = |at: usize| doc.text.as_bytes()[at - 1].is_ascii_whitespace();
+                let cut_start = !doc.text.first_in_line(*b) && !spaced(b.start);
+                let cut_end = !ends_line && !spaced(b.end);
+                words_to_check(seg, cut_start, cut_end, |a, z| {
+                    let busy = |r: Option<(usize, usize)>| r.is_some_and(|(from, to)| from <= b.start + z && to >= b.start + a);
+                    if !busy(typing) && !busy(composing) && speller.wrong(&seg[a..z], &mut new_words) {
+                        paint_squiggle(&painter, g, origin, char_of(seg, a), char_of(seg, z), squiggle);
+                    }
+                });
+            }
             if show_whitespace {
                 for row in &g.rows {
                     let rect = row.rect().translate(origin.to_vec2());
@@ -5098,6 +5159,9 @@ impl Stillpad {
                     });
                 });
             }
+        }
+        if let Some(speller) = &self.speller {
+            speller.send(new_words, ctx.viewport_id());
         }
         let no_room = std::mem::take(&mut doc.no_room);
         if doc.text.version() != version {
@@ -6413,7 +6477,278 @@ fn reveal_cursor(ui: &egui::Ui, lay: &Lay, text: &Text, view: &mut View, view_h:
     }
 }
 
+type Dictionary = Box<dyn Fn(&str) -> bool>;
+
+const SPELL_CACHE: usize = 100_000;
+const LONGEST_WORD: usize = 60;
+const NO_DICTIONARY: &str = if cfg!(windows) {
+    "Windows has no spelling dictionary for your language, so spell check can't mark anything.\n\nTo add one, open Windows Settings, then Time & language, then Language & region, and add your language with its basic typing. Then turn spell check off and on again."
+} else if cfg!(target_os = "macos") {
+    "This Mac's spelling dictionary didn't open, so spell check can't mark anything."
+} else {
+    "Stillpad found no spelling dictionary for your language, so spell check can't mark anything.\n\nInstall one from your package manager, such as hunspell-en-gb or hunspell-en_gb. Then turn spell check off and on again."
+};
+
+#[derive(Default)]
+struct SpellAnswers {
+    words: Vec<(String, bool)>,
+    missing: bool,
+}
+
+struct Speller {
+    known: std::collections::HashMap<String, Option<bool>>,
+    ask: std::sync::mpsc::Sender<(Vec<String>, egui::ViewportId)>,
+    answers: Arc<std::sync::Mutex<SpellAnswers>>,
+}
+
+impl Speller {
+    fn start(ctx: &egui::Context, open: fn() -> Option<Dictionary>) -> Self {
+        let (ask, asked) = std::sync::mpsc::channel::<(Vec<String>, egui::ViewportId)>();
+        let answers: Arc<std::sync::Mutex<SpellAnswers>> = Arc::default();
+        let out = answers.clone();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new().name("spelling".to_owned()).spawn(move || {
+            let dictionary = open();
+            while let Ok((words, window)) = asked.recv() {
+                let mut found = SpellAnswers::default();
+                match &dictionary {
+                    Some(right) => found.words = words.into_iter().map(|w| {
+                        let good = spelled_right(&w, right);
+                        (w, good)
+                    }).collect(),
+                    None => found.missing = true,
+                }
+                if let Ok(mut out) = out.lock() {
+                    out.words.append(&mut found.words);
+                    out.missing |= found.missing;
+                }
+                ctx.request_repaint_of(window);
+                if dictionary.is_none() {
+                    return;
+                }
+            }
+        });
+        Self { known: std::collections::HashMap::new(), ask, answers }
+    }
+
+    fn collect(&mut self) -> (bool, bool) {
+        let Ok(mut answers) = self.answers.lock() else { return (false, false) };
+        let missing = std::mem::take(&mut answers.missing);
+        let words = std::mem::take(&mut answers.words);
+        drop(answers);
+        let marks = words.iter().any(|(_, good)| !good);
+        self.known.extend(words.into_iter().map(|(w, good)| (w, Some(good))));
+        (marks, missing)
+    }
+
+    fn wrong(&mut self, word: &str, new: &mut Vec<String>) -> bool {
+        match self.known.get(word) {
+            Some(answer) => *answer == Some(false),
+            None => {
+                if self.known.len() >= SPELL_CACHE {
+                    self.known.clear();
+                }
+                self.known.insert(word.to_owned(), None);
+                new.push(word.to_owned());
+                false
+            }
+        }
+    }
+
+    fn send(&self, words: Vec<String>, window: egui::ViewportId) {
+        if !words.is_empty() {
+            let _ = self.ask.send((words, window));
+        }
+    }
+}
+
+fn spelled_right(word: &str, right: &Dictionary) -> bool {
+    let word = word.replace('\u{2019}', "'");
+    let one = |w: &str| right(w) || w.strip_suffix("'s").is_some_and(right);
+    one(&word) || (word.contains('-') && word.split('-').all(|part| part.chars().nth(1).is_none() || one(part)))
+}
+
+fn is_accent(c: char) -> bool {
+    ('\u{300}'..='\u{36f}').contains(&c)
+}
+
+fn worth_checking(word: &str) -> bool {
+    let mut letters = 0;
+    let mut first = true;
+    for c in word.chars() {
+        match c {
+            '-' => first = true,
+            '\'' | '\u{2019}' => {}
+            c if is_accent(c) => {}
+            c if c.is_lowercase() || (first && c.is_uppercase()) => {
+                letters += 1;
+                first = false;
+            }
+            _ => return false,
+        }
+    }
+    letters > 1 && word.len() <= LONGEST_WORD
+}
+
+fn words_to_check(seg: &str, cut_start: bool, cut_end: bool, mut each: impl FnMut(usize, usize)) {
+    let in_word = |c: char| c.is_alphanumeric() || is_accent(c) || matches!(c, '_' | '\'' | '\u{2019}' | '-');
+    let edge = |c: char| matches!(c, '_' | '\'' | '\u{2019}' | '-');
+    let mut at = 0;
+    for chunk in seg.split(char::is_whitespace) {
+        let start = at;
+        let end = start + chunk.len();
+        at = end + seg[end..].chars().next().map_or(0, char::len_utf8);
+        if chunk.is_empty() || (cut_start && start == 0) || (cut_end && end == seg.len()) || looks_like_address(chunk) {
+            continue;
+        }
+        let mut from = 0;
+        for word in chunk.split(|c| !in_word(c)) {
+            let word_start = start + from;
+            from += word.len() + chunk[from + word.len()..].chars().next().map_or(0, char::len_utf8);
+            let left = word.trim_start_matches(edge);
+            let a = word_start + word.len() - left.len();
+            let word = left.trim_end_matches(edge);
+            if worth_checking(word) {
+                each(a, a + word.len());
+            }
+        }
+    }
+}
+
+fn looks_like_address(chunk: &str) -> bool {
+    if chunk.contains(['@', '\\']) || chunk.contains("://") {
+        return true;
+    }
+    let inner = chunk.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+    if inner.starts_with('/') || inner.matches('/').count() > 1 {
+        return true;
+    }
+    let mut dots = inner.match_indices('.');
+    dots.any(|(i, _)| {
+        inner[..i].chars().next_back().is_some_and(char::is_alphanumeric) && inner[i + 1..].chars().next().is_some_and(char::is_alphanumeric)
+    })
+}
+
+#[cfg(windows)]
+fn system_dictionary() -> Option<Dictionary> {
+    use windows::Win32::Globalization::{GetUserDefaultLocaleName, ISpellChecker, ISpellCheckerFactory, SpellCheckerFactory};
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
+    use windows::core::HSTRING;
+    static KEEP_COM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !KEEP_COM.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok()) {
+        return None;
+    }
+    let factory: ISpellCheckerFactory = unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let mut languages: Vec<String> = windows::System::UserProfile::GlobalizationPreferences::Languages()
+        .map(|all| all.into_iter().map(|l| l.to_string()).collect())
+        .unwrap_or_default();
+    let mut name = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(&mut name) };
+    if len > 1 {
+        languages.push(String::from_utf16_lossy(&name[..len as usize - 1]));
+    }
+    let family = |tag: &str| tag.split('-').next().unwrap_or_default().to_lowercase();
+    let mut have: Vec<String> = Vec::new();
+    let mut checkers: Vec<ISpellChecker> = Vec::new();
+    for tag in languages {
+        let wide = HSTRING::from(tag.as_str());
+        if have.contains(&family(&tag)) || !unsafe { factory.IsSupported(&wide) }.is_ok_and(|yes| yes.as_bool()) {
+            continue;
+        }
+        if let Ok(checker) = unsafe { factory.CreateSpellChecker(&wide) } {
+            have.push(family(&tag));
+            checkers.push(checker);
+        }
+    }
+    if checkers.is_empty() {
+        return None;
+    }
+    Some(Box::new(move |word| {
+        let wide = HSTRING::from(word);
+        checkers.iter().any(|checker| {
+            let Ok(errors) = (unsafe { checker.Check(&wide) }) else { return true };
+            let mut error = None;
+            let _ = unsafe { errors.Next(&mut error) };
+            error.is_none()
+        })
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn system_dictionary() -> Option<Dictionary> {
+    use objc2_app_kit::NSSpellChecker;
+    use objc2_foundation::NSString;
+    let checker = objc2::rc::autoreleasepool(|_| NSSpellChecker::sharedSpellChecker());
+    Some(Box::new(move |word| {
+        objc2::rc::autoreleasepool(|_| checker.checkSpellingOfString_startingAt(&NSString::from_str(word), 0).length == 0)
+    }))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_dictionary() -> Option<Dictionary> {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let locale = var("LC_ALL").or_else(|| var("LC_MESSAGES")).or_else(|| var("LANG")).unwrap_or_default();
+    let mut folders: Vec<PathBuf> = var("DICPATH").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
+    let home = var("XDG_DATA_HOME").map(PathBuf::from).or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    folders.extend(home.map(|h| h.join("hunspell")));
+    folders.extend(["/usr/share/hunspell", "/usr/local/share/hunspell", "/usr/share/myspell", "/usr/share/myspell/dicts"].map(PathBuf::from));
+    let (aff, dic) = find_dictionary(&folders, &locale)?;
+    let dictionary = spellbook::Dictionary::new(&read_dictionary(&aff)?, &read_dictionary(&dic)?).ok()?;
+    Some(Box::new(move |word| dictionary.check(word)))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn find_dictionary(folders: &[PathBuf], locale: &str) -> Option<(PathBuf, PathBuf)> {
+    let name = locale.split(['.', '@']).next().unwrap_or_default();
+    let name = if matches!(name, "" | "C" | "POSIX") { "en_US" } else { name };
+    let family = name.split('_').next().unwrap_or_default();
+    let mut found: Vec<(bool, String, PathBuf)> = Vec::new();
+    for folder in folders {
+        for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = file.path();
+            let stem = path.file_stem().map(|s| s.to_string_lossy().replace('-', "_")).unwrap_or_default();
+            if path.extension().is_some_and(|e| e == "aff") && stem.split('_').next() == Some(family) && path.with_extension("dic").is_file() {
+                found.push((stem != name, stem, path));
+            }
+        }
+    }
+    found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let aff = found.into_iter().next()?.2;
+    let dic = aff.with_extension("dic");
+    Some((aff, dic))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_dictionary(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8(bytes).unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect()))
+}
+
+fn paint_squiggle(painter: &egui::Painter, g: &egui::Galley, origin: egui::Pos2, a: usize, z: usize, color: Color32) {
+    each_span(g, a, z, 0.0, |rect| {
+        let rect = rect.translate(origin.to_vec2());
+        let y = rect.bottom() - 2.0;
+        let mut points = Vec::new();
+        let mut x = rect.left();
+        let mut up = false;
+        while x < rect.right() {
+            points.push(egui::pos2(x, if up { y - 1.25 } else { y + 1.25 }));
+            x += 2.5;
+            up = !up;
+        }
+        if points.len() > 1 {
+            painter.line(points, Stroke::new(1.2, color));
+        }
+    });
+}
+
 fn paint_span(painter: &egui::Painter, g: &egui::Galley, origin: egui::Pos2, a: usize, z: usize, tail: f32, color: Color32) {
+    each_span(g, a, z, tail, |rect| {
+        painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, color);
+    });
+}
+
+fn each_span(g: &egui::Galley, a: usize, z: usize, tail: f32, mut each: impl FnMut(egui::Rect)) {
     let mut rs = 0;
     let last = g.rows.len().saturating_sub(1);
     for (i, row) in g.rows.iter().enumerate() {
@@ -6425,8 +6760,7 @@ fn paint_span(painter: &egui::Painter, g: &egui::Galley, origin: egui::Pos2, a: 
         if lo < hi || (lo == hi && extra > 0.0 && lo <= re) {
             let x0 = row.pos.x + row.x_offset(egui::text::CharIndex(lo - rs));
             let x1 = row.pos.x + row.x_offset(egui::text::CharIndex(hi - rs)) + extra;
-            let rect = egui::Rect::from_min_max(egui::pos2(x0, row.min_y()), egui::pos2(x1, row.max_y()));
-            painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, color);
+            each(egui::Rect::from_min_max(egui::pos2(x0, row.min_y()), egui::pos2(x1, row.max_y())));
         }
         rs = re;
     }
@@ -7226,6 +7560,7 @@ fn is_shortcut(event: &egui::Event) -> bool {
     let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { return false };
     match key {
         Key::F3 => true,
+        Key::F7 => modifiers.shift,
         Key::S | Key::N | Key::T | Key::F | Key::G | Key::O | Key::W => modifiers.command,
         Key::Tab => modifiers.ctrl || modifiers.command,
         _ => false,
@@ -7298,6 +7633,7 @@ struct Settings {
     theme: egui::ThemePreference,
     font_size: u32,
     show_whitespace: bool,
+    spell_check: bool,
     auto_save: bool,
     close_with_last_tab: bool,
     tab_size: u32,
@@ -7321,6 +7657,7 @@ impl Default for Settings {
             theme: egui::ThemePreference::System,
             font_size: EDITOR_FONT_SIZE,
             show_whitespace: false,
+            spell_check: false,
             auto_save: false,
             close_with_last_tab: false,
             tab_size: TAB_SIZE,
@@ -7365,6 +7702,7 @@ impl Settings {
                     "line_numbers" => settings.line_numbers = on,
                     "line_wrap" => settings.line_wrap = on,
                     "show_whitespace" => settings.show_whitespace = on,
+                    "spell_check" => settings.spell_check = on,
                     "auto_save" => settings.auto_save = on,
                     "close_with_last_tab" => settings.close_with_last_tab = on,
                     "status_bar" => settings.status_bar = on,
@@ -7406,7 +7744,7 @@ impl Settings {
         write_private(
             &Self::path(),
             format!(
-                "{window}line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\nauto_save={}\ntab_size={}\nscheme={}\nstatus_bar={}\nmatch_case={}\nclose_with_last_tab={}\n",
+                "{window}line_numbers={}\nline_wrap={}\nupdate_check={}\nupdate_asked={}\nlast_update_check={}\nlatest_release={}\ntheme={}\nfont_size={}\nshow_whitespace={}\nauto_save={}\ntab_size={}\nscheme={}\nstatus_bar={}\nmatch_case={}\nclose_with_last_tab={}\nspell_check={}\n",
                 on_off(self.line_numbers),
                 on_off(self.line_wrap),
                 on_off(self.update_check),
@@ -7425,7 +7763,8 @@ impl Settings {
                 self.scheme.key(),
                 on_off(self.status_bar),
                 on_off(self.match_case),
-                on_off(self.close_with_last_tab)
+                on_off(self.close_with_last_tab),
+                on_off(self.spell_check)
             )
             .as_bytes(),
         )
@@ -10970,6 +11309,167 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "new text from elsewhere", "an older version was saved over the other program's, without asking");
     }
 
+    fn found_words(seg: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        words_to_check(seg, false, false, |a, z| out.push(&seg[a..z]));
+        out
+    }
+
+    fn squiggles(screen: &mut Screen, app: &mut Stillpad) -> usize {
+        screen.time += 0.1;
+        let mut raw = window_state(true, false);
+        raw.time = Some(screen.time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 640.0)));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = screen.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+        let shapes = std::mem::take(&mut out.shapes);
+        out.drop_without_applying_deltas();
+        let red = |c: Color32| c == Color32::from_rgb(255, 99, 97) || c == Color32::from_rgb(209, 36, 47);
+        shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Path(p) if matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if red(c))))
+            .count()
+    }
+
+    fn squiggles_reach(screen: &mut Screen, app: &mut Stillpad, want: usize) -> bool {
+        for _ in 0..200 {
+            if squiggles(screen, app) == want {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn spell_check_picks_out_only_real_words() {
+        assert_eq!(found_words("Hello, wrold! It's 'quoted' _here_."), ["Hello", "wrold", "It's", "quoted", "here"]);
+        assert_eq!(found_words("caf\u{e9} don\u{2019}t well-known and/or"), ["caf\u{e9}", "don\u{2019}t", "well-known", "and", "or"]);
+        assert_eq!(found_words("NASA getValue snake_case abc123 a I \u{6f22}\u{5b57} \u{1F600}"), Vec::<&str>::new());
+        assert_eq!(found_words("https://exmaple.com/a me@exmaple.com C:\\Usres\\x src/main.rs /usr/bni www.exmaple.com"), Vec::<&str>::new());
+        assert_eq!(found_words("end. Next line\tthen (this)"), ["end", "Next", "line", "then", "this"]);
+        let mut cut = Vec::new();
+        words_to_check("lf middle ha", true, true, |a, z| cut.push((a, z)));
+        assert_eq!(cut, [(3, 9)], "a word cut in two was checked in halves");
+        assert_eq!(found_words(&"x".repeat(61)), Vec::<&str>::new());
+        assert_eq!(found_words(""), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn shift_f7_turns_spell_check_on_and_off_and_is_kept() {
+        let dir = sandbox("spell-key");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "some text").unwrap();
+        let mut app = app(vec![f], true);
+        let mut screen = Screen::new(&mut app);
+        assert!(!app.settings.spell_check, "spell check should start off");
+        screen.press(&mut app, Modifiers::NONE, Key::F7);
+        assert!(!app.settings.spell_check, "F7 alone should do nothing");
+        screen.press(&mut app, Modifiers::SHIFT, Key::F7);
+        assert!(app.settings.spell_check && app.speller.is_some());
+        assert!(Settings::load().spell_check, "the setting wasn't kept");
+        screen.press(&mut app, Modifiers::SHIFT, Key::F7);
+        assert!(!app.settings.spell_check && app.speller.is_none(), "the dictionary stayed in memory");
+        assert!(!Settings::load().spell_check);
+        assert_eq!(app.docs[0].text, "some text");
+        assert!(!app.docs[0].dirty());
+    }
+
+    #[test]
+    fn wrong_words_get_a_squiggle_but_not_while_typing_them() {
+        sandbox("spell-marks");
+        let mut app = app(Vec::new(), true);
+        app.docs[0].text = "wrnog right wrnog\nright".into();
+        let mut screen = Screen::new(&mut app);
+        assert_eq!(squiggles(&mut screen, &mut app), 0, "squiggles with spell check off");
+        app.settings.spell_check = true;
+        app.speller = Some(Speller::start(&screen.ctx, || Some(Box::new(|w| !w.starts_with("wrn")))));
+        assert!(squiggles_reach(&mut screen, &mut app, 2), "both wrong words should be marked");
+        screen.click(&mut app, 500.0, 300.0);
+        screen.show(&mut app, vec![egui::Event::Text(" wrnx".into())], Modifiers::NONE);
+        screen.settle(&mut app);
+        assert_eq!(app.docs[0].text, "wrnog right wrnog\nright wrnx");
+        assert!(!app.speller.as_ref().unwrap().known.contains_key("wrnx"), "a half-typed word was checked");
+        assert_eq!(squiggles(&mut screen, &mut app), 2);
+        screen.show(&mut app, vec![egui::Event::Text(" ".into())], Modifiers::NONE);
+        assert!(squiggles_reach(&mut screen, &mut app, 3), "a finished word should be marked");
+        app.settings.spell_check = false;
+        assert_eq!(squiggles(&mut screen, &mut app), 0);
+    }
+
+    #[test]
+    fn a_missing_dictionary_is_said_once_and_only_when_turned_on() {
+        sandbox("spell-missing");
+        let mut app = app(Vec::new(), true);
+        app.docs[0].text = "words here".into();
+        let mut screen = Screen::new(&mut app);
+        app.settings.spell_check = true;
+        for asked in [false, true] {
+            app.spell_asked = asked;
+            app.speller = Some(Speller::start(&screen.ctx, || None));
+            for _ in 0..30 {
+                screen.show(&mut app, Vec::new(), Modifiers::NONE);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(app.errors.len(), usize::from(asked));
+        }
+    }
+
+    #[test]
+    fn turning_spell_check_on_and_off_again_and_again_is_safe() {
+        let ctx = egui::Context::default();
+        for round in 0..40 {
+            let mut speller = Speller::start(&ctx, system_dictionary);
+            speller.send(vec!["hello".to_owned(), "wrold".to_owned()], egui::ViewportId::ROOT);
+            let mut answered = false;
+            for _ in 0..500 {
+                let (marks, missing) = speller.collect();
+                if marks || missing {
+                    answered = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(answered, "no answer in round {round}");
+            drop(speller);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn spelling_threads_can_start_and_stop_over_each_other() {
+        std::thread::scope(|scope| {
+            for lane in 0..6u64 {
+                scope.spawn(move || {
+                    let ctx = egui::Context::default();
+                    for round in 0..60u64 {
+                        let speller = Speller::start(&ctx, system_dictionary);
+                        speller.send(vec!["hello".to_owned(), "wrold".to_owned()], egui::ViewportId::ROOT);
+                        std::thread::sleep(std::time::Duration::from_micros((lane * 977 + round * 613) % 9000));
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_dictionary_knows_right_from_wrong() {
+        let Some(right) = system_dictionary() else { return };
+        for word in ["hello", "Hello", "don\u{2019}t", "Matt's", "well-known"] {
+            assert!(spelled_right(word, &right), "{word}");
+        }
+        for word in ["wrold", "teh", "speling", "wrold-known"] {
+            assert!(!spelled_right(word, &right), "{word}");
+        }
+        let start = std::time::Instant::now();
+        for i in 0..1000 {
+            let end: String = format!("{i:03}").bytes().map(|b| (b - b'0' + b'a') as char).collect();
+            spelled_right(&format!("word{end}"), &right);
+        }
+        println!("1000 new words: {:?}", start.elapsed());
+    }
+
     #[test]
     fn a_reload_under_a_message_does_not_break_find() {
         let dir = sandbox("find-reload");
@@ -12717,6 +13217,7 @@ mod tests {
                 app.settings.line_wrap = roll(2) == 0;
                 app.settings.status_bar = roll(2) == 0;
                 app.settings.show_whitespace = roll(2) == 0;
+                app.settings.spell_check = roll(2) == 0;
                 let i = roll(app.docs.len());
                 let lines = [0, 8, 9, 98, 99, 9_999, 100_000][roll(7)];
                 app.docs[i].text = format!("{}{}", "ab c\t\u{1F600}\n".repeat(lines), "word ".repeat(roll(3) * 900)).as_str().into();
