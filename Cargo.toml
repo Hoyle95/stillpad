@@ -2,7 +2,7 @@
 name = "stillpad"
 version = "0.7.0"
 edition = "2024"
-license = "Apache-2.0"
+license = "GPL-3.0-only"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "wayland", "x11"] }

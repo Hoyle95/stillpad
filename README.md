@@ -107,7 +107,7 @@ Click the stones at the top left. The same menu has New tab, Open, Save, Save as
 
 ## Licence
 
-The code is open source, under the [Apache License 2.0](LICENSE). **The Stillpad name, logo and other branding aren't included.** You're welcome to share your own version, but give it a different name and logo. Details are in the [notice](NOTICE.md).
+The code is open source, under the [GNU General Public License, version 3](LICENSE). **The Stillpad name, logo and other branding aren't included.** You're welcome to share your own version, but share its code under the same licence, and give it a different name and logo. Details are in the [notice](NOTICE.md).
 
 ## Get in touch
 

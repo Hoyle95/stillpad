@@ -2,7 +2,7 @@
 
 Stillpad, copyright 2026 Hoyle95.
 
-The code is licensed under the [Apache License, Version 2.0](LICENSE).
+The code is licensed under the [GNU General Public License, version 3 only](LICENSE).
 
 The name "Stillpad", the Stillpad logo and other Stillpad branding are not covered by that licence. Forks and copies are welcome, but must not use the name, the logo or the branding.
 
